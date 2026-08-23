@@ -17,6 +17,7 @@ import {
   deriveRouteShapingPlan,
   executeDerivedRouteRequest,
   effectiveConstructionMetadata,
+  evaluateRefinedProviderCandidate,
   isCalibrationSafeObservation,
   hasSafeDerivedWaypointSeparation,
   isSafeRefinementCorridorPlan,
@@ -31,7 +32,12 @@ import {
 } from "./route-duration-refinement";
 import { haversineDistanceMeters } from "./scenic-waypoint";
 import { sphericalPointToSegmentDistanceMeters } from "./route-evidence-association";
-import { selectRouteCandidate } from "./route-selection";
+import { evaluateRouteCoherence } from "./route-coherence";
+import {
+  candidateSelectionDiagnostics,
+  maximumAllowedDurationSeconds,
+  selectRouteCandidate,
+} from "./route-selection";
 import type { ComputedDirections } from "./google-maps.server";
 
 function encode(points: Array<{ lat: number; lng: number }>): string {
@@ -338,6 +344,51 @@ describe("bounded duration refinement", () => {
         MAX_DERIVED_WAYPOINT_DISPLACEMENT_FROM_SOURCE_METERS +
           DERIVED_MOVEMENT_NUMERICAL_EPSILON_METERS,
     );
+  });
+
+  it("reassociates derived evidence from returned geometry without inheriting parent proximity", () => {
+    const exactFamily = family();
+    assert.ok(exactFamily);
+    const derived = deriveRouteShapingPlan(
+      exactFamily,
+      exactFamily.currentDisplacementMeters + 2_400,
+    );
+    assert.ok(derived);
+    const start = { lat: 0, lng: 0, formatted: "Start" };
+    const end = { lat: 0, lng: 1, formatted: "End" };
+    const baseline = computed([start, end], 3_600, 111_000);
+    const response = computed([start, derived.waypoints[0], end], 6_600, 120_000);
+    const evaluation = evaluateRefinedProviderCandidate({
+      baseline,
+      directions: response,
+      priorDirections: [baseline],
+      shapingPlan: derived,
+      evidencePlaces: [
+        {
+          ...exactFamily.sourcePlan.waypoints[0],
+          id: "parent-only-place",
+        },
+        ...Array.from({ length: 4 }, (_, index) => ({
+          ...derived.waypoints[0],
+          id: `response-adjacent-place-${index}`,
+        })),
+      ],
+      start,
+      end,
+      mood: "Peaceful",
+      theme: "Forest",
+      requestedExtraMinutes: 65,
+      requiredStopCount: 0,
+    });
+
+    assert.equal(evaluation.evidenceAssociation.evidenceConsidered, 5);
+    assert.equal(evaluation.evidenceAssociation.evidenceMatchedToGeometry, 4);
+    assert.equal(evaluation.evidenceAssociation.evidenceMatchedThroughWaypoints, 0);
+    assert.equal(
+      evaluation.evidenceAssociation.matchedGeometryPlaces[0]?.id,
+      "response-adjacent-place-0",
+    );
+    assert.ok(evaluation.scoreResult.total >= 50);
   });
 
   it("derives inward for one- and two-waypoint families while preserving topology", () => {
@@ -1879,6 +1930,11 @@ describe("bounded duration refinement", () => {
       familyId: exactFamily.familyId,
       attemptNumber: 1,
     });
+    assert.equal(candidates[2].scenicWaypoints.length, 0);
+    assert.deepEqual(
+      candidates[2].evidenceAssociationWaypoints?.map(({ id }) => id),
+      exactFamily.sourcePlan.waypoints.map(({ id }) => id),
+    );
     const finalPass = orchestration.finalPass;
     const refined = finalPass.scoredCandidates.find(
       (candidate) => candidate.candidateId === "duration-refinement-2",
@@ -1896,6 +1952,148 @@ describe("bounded duration refinement", () => {
       orchestration.finalPassWithoutRecordedCandidates.selection.timeTargetOutcome,
       "MEANINGFUL_FALLBACK",
     );
+  });
+
+  it("scores and selects all three live-shaped quality cases from response geometry", () => {
+    const start = { lat: 0, lng: 0, formatted: "Start" };
+    const end = { lat: 0, lng: 1, formatted: "End" };
+    const baselineSeconds = 20_000;
+    const route = (id: string, index: number, addedMinutes: number, latitude: number) => {
+      const directions = computed(
+        [start, { lat: latitude, lng: 0.5 }, end],
+        baselineSeconds + addedMinutes * 60,
+        latitude < 0 ? 115_000 : 116_000,
+      );
+      return {
+        candidateId: id,
+        explorationStage: index,
+        directions,
+        source: "scenik" as const,
+        selectedWaypointReason: null,
+        intendedAddedMinutes: addedMinutes,
+        constructionTargetMinutes: addedMinutes,
+        durationTargetClassification: null,
+        scenicWaypoints: [],
+        routeShapeEligible: evaluateRouteCoherence(directions.encodedPolyline).routeShapeEligible,
+      };
+    };
+    const baseline = {
+      ...route("baseline-0", 0, 0, 0),
+      source: "fastest" as const,
+      routeShapeEligible: true,
+    };
+    const evidenceAt = (latitude: number, count: number, prefix: string) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `${prefix}-${index}`,
+        lat: latitude,
+        lng: 0.5,
+        primaryType: index <= 2 ? "woods" : "farmers_market",
+        types:
+          index === 0
+            ? ["woods", "museum", "scenic_spot", "tourist_attraction"]
+            : index <= 2
+              ? ["woods"]
+              : ["farmers_market"],
+      }));
+    const run = (
+      allowance: number,
+      candidates: RouteCandidateForFinalScoring[],
+      evidencePlaces: ReturnType<typeof evidenceAt>,
+    ) =>
+      scoreAndSelectRouteCandidateCollection({
+        candidates,
+        evidencePlaces,
+        start,
+        end,
+        mood: "Peaceful",
+        theme: "Forest",
+        requestedExtraMinutes: allowance,
+        requiredStopCount: 0,
+      });
+
+    const firstResponse = route("live-65-one", 1, 46, 0.1);
+    const first = run(65, [baseline, firstResponse], evidenceAt(0.1, 1, "one"));
+    const firstCandidate = first.scoredCandidates.find(
+      ({ candidateId }) => candidateId === "live-65-one",
+    );
+    assert.ok(firstCandidate);
+    const firstDiagnostic = candidateSelectionDiagnostics(
+      first.scoredCandidates,
+      first.selection,
+      65,
+    ).find(({ candidateId }) => candidateId === "live-65-one");
+    assert.ok(firstDiagnostic);
+    assert.equal(first.selection.selected.candidateId, firstCandidate.candidateId);
+    assert.equal(firstCandidate.directions, firstResponse.directions);
+    assert.equal(firstCandidate.directions.durationSeconds, baselineSeconds + 46 * 60);
+    assert.equal(firstCandidate.score, 44);
+    assert.equal(firstCandidate.evidenceAssociation.evidenceMatchedToGeometry, 1);
+    assert.equal(firstCandidate.evidenceAssociation.evidenceMatchedThroughWaypoints, 0);
+    assert.equal(firstDiagnostic.eligible, true);
+    assert.equal(firstDiagnostic.duplicate, false);
+    assert.equal(firstCandidate.routeShapeEligible, true);
+    assert.ok(
+      firstCandidate.directions.durationSeconds <=
+        maximumAllowedDurationSeconds(baselineSeconds, 65),
+    );
+    assert.equal(firstDiagnostic.evidenceStrength, 4);
+    assert.equal(firstDiagnostic.timeCommitmentEligible, true);
+    assert.equal(firstDiagnostic.preferredQualityEligible, false);
+    assert.equal(firstDiagnostic.selectionReason, "TIME_COMMITMENT_MEANINGFUL_FALLBACK");
+    assert.equal(
+      first.scoredCandidates.some(({ originalIndex, score }) => originalIndex !== 0 && score >= 50),
+      false,
+    );
+
+    const secondTargetResponse = route("live-65-target", 1, 61.7, 0.1);
+    const secondQualityResponse = route("live-65-quality", 2, 41.8, -0.1);
+    const second = run(
+      65,
+      [baseline, secondTargetResponse, secondQualityResponse],
+      [...evidenceAt(0.1, 1, "weak"), ...evidenceAt(-0.1, 4, "quality")],
+    );
+    const secondTarget = second.scoredCandidates.find(
+      ({ candidateId }) => candidateId === "live-65-target",
+    );
+    const secondQuality = second.scoredCandidates.find(
+      ({ candidateId }) => candidateId === "live-65-quality",
+    );
+    assert.ok(secondTarget && secondQuality);
+    assert.equal(secondTarget.score, 44);
+    assert.equal(secondQuality.score, 59);
+    assert.equal(secondQuality.directions, secondQualityResponse.directions);
+    assert.equal(secondQuality.directions.durationSeconds, baselineSeconds + 41.8 * 60);
+    assert.deepEqual(secondQuality.evidence, {
+      natural: 3,
+      historic: 0,
+      cultural: 1,
+      coastal: 0,
+      viewpoint: 1,
+      wildlife: 0,
+      food: 1,
+      otherPoi: 1,
+    });
+    assert.equal(second.selection.selected.candidateId, "live-65-quality");
+
+    const thirdTargetResponse = route("live-120-target", 1, 82, 0.1);
+    const thirdQualityResponse = route("live-120-quality", 2, 42, -0.1);
+    const third = run(
+      120,
+      [baseline, thirdTargetResponse, thirdQualityResponse],
+      [...evidenceAt(0.1, 1, "weak-120"), ...evidenceAt(-0.1, 3, "quality-120")],
+    );
+    const thirdTarget = third.scoredCandidates.find(
+      ({ candidateId }) => candidateId === "live-120-target",
+    );
+    const thirdQuality = third.scoredCandidates.find(
+      ({ candidateId }) => candidateId === "live-120-quality",
+    );
+    assert.ok(thirdTarget && thirdQuality);
+    assert.equal(thirdTarget.score, 44);
+    assert.equal(thirdQuality.score, 57);
+    assert.equal(thirdQuality.directions, thirdQualityResponse.directions);
+    assert.equal(thirdQuality.directions.durationSeconds, baselineSeconds + 42 * 60);
+    assert.equal(third.selection.selected.candidateId, "live-120-quality");
   });
 
   it("executes the captured +30 downward fixture through Production recording and selection", async () => {
@@ -2344,6 +2542,11 @@ describe("bounded duration refinement", () => {
     );
     assert.ok(refined);
     assert.equal(refined.evidenceAssociation.evidenceMatchedToGeometry, 0);
+    assert.equal(refined.evidenceAssociation.evidenceMatchedThroughWaypoints, 0);
+    assert.equal(
+      evidenceFree.candidates[1].evidenceAssociationWaypoints?.[0]?.id,
+      fixture.shapingPlan.waypoints[0].id,
+    );
   });
 
   it("keeps a naturally calculated sub-60 route out of final selection", () => {

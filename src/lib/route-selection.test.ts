@@ -7,6 +7,7 @@ import {
   candidateSelectionDiagnostics,
   candidateBudgetUtilisation,
   MIN_ACCEPTABLE_TARGET_SCORE,
+  MIN_BALANCED_FALLBACK_SCORE,
   MIN_TIME_COMMITMENT_SCORE,
   MIN_TIME_COMMITMENT_SCORE_IMPROVEMENT,
   maximumAllowedDurationSeconds,
@@ -35,6 +36,218 @@ function candidate(
 }
 
 describe("selectRouteCandidate", () => {
+  it("enforces every balanced-quality score and utilisation boundary", () => {
+    const baselineSeconds = 10_000;
+    const allowanceMinutes = 100;
+    const evidence = {
+      natural: 1,
+      historic: 0,
+      cultural: 0,
+      coastal: 0,
+      viewpoint: 0,
+      wildlife: 0,
+      food: 0,
+      otherPoi: 0,
+    };
+    const baseline = { ...candidate(0, baselineSeconds, 30), candidateId: "boundary-baseline" };
+    const scenic = (index: number, addedSeconds: number, score: number) => ({
+      ...candidate(index, baselineSeconds + addedSeconds, score),
+      candidateId: `boundary-${index}`,
+      source: "scenik" as const,
+      evidence,
+      routeShapeEligible: true,
+    });
+    const evaluate = (route: ReturnType<typeof scenic>) => {
+      const input = [baseline, route];
+      const selection = selectRouteCandidate(input, allowanceMinutes);
+      const diagnostics = candidateSelectionDiagnostics(input, selection, allowanceMinutes);
+      return {
+        selection,
+        routeDiagnostic: diagnostics[1],
+        selectedDiagnostic: diagnostics.find(({ selected }) => selected),
+      };
+    };
+
+    const utilisationCases = [
+      {
+        addedSeconds: 2_099,
+        selected: "boundary-baseline",
+        eligible: true,
+        timeCommitmentEligible: false,
+        reason: "BASELINE_FALLBACK",
+      },
+      {
+        addedSeconds: 2_100,
+        selected: "boundary-2",
+        eligible: true,
+        timeCommitmentEligible: true,
+        reason: "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION",
+      },
+      {
+        addedSeconds: 4_499,
+        selected: "boundary-3",
+        eligible: true,
+        timeCommitmentEligible: true,
+        reason: "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION",
+      },
+      {
+        addedSeconds: 4_500,
+        selected: "boundary-4",
+        eligible: true,
+        timeCommitmentEligible: true,
+        reason: "TIME_COMMITMENT_TARGET_FALLBACK",
+      },
+      {
+        addedSeconds: 6_000,
+        selected: "boundary-5",
+        eligible: true,
+        timeCommitmentEligible: true,
+        reason: "TIME_COMMITMENT_TARGET_FALLBACK",
+      },
+      {
+        addedSeconds: 6_001,
+        selected: "boundary-baseline",
+        eligible: false,
+        timeCommitmentEligible: false,
+        reason: "BASELINE_FALLBACK",
+      },
+    ] as const;
+    utilisationCases.forEach((expected, offset) => {
+      const result = evaluate(scenic(offset + 1, expected.addedSeconds, 50));
+      assert.equal(result.selection.selected.candidateId, expected.selected);
+      assert.equal(result.routeDiagnostic.eligible, expected.eligible);
+      assert.equal(result.routeDiagnostic.timeCommitmentEligible, expected.timeCommitmentEligible);
+      assert.equal(result.selectedDiagnostic?.selectionReason, expected.reason);
+    });
+
+    const scoreCases = [
+      { score: 49.999, preferred: false, reason: "TIME_COMMITMENT_TARGET_FALLBACK" },
+      { score: 50, preferred: false, reason: "TIME_COMMITMENT_TARGET_FALLBACK" },
+      { score: 59.999, preferred: false, reason: "TIME_COMMITMENT_TARGET_FALLBACK" },
+      { score: 60, preferred: true, reason: "TARGET_BAND_HIGHEST_SCENIC_QUALITY" },
+    ] as const;
+    scoreCases.forEach((expected, offset) => {
+      const result = evaluate(scenic(20 + offset, 4_500, expected.score));
+      assert.equal(result.selection.selected.candidateId, `boundary-${20 + offset}`);
+      assert.equal(result.routeDiagnostic.eligible, true);
+      assert.equal(result.routeDiagnostic.preferredQualityEligible, expected.preferred);
+      assert.equal(result.routeDiagnostic.timeCommitmentEligible, true);
+      assert.equal(result.selectedDiagnostic?.selectionReason, expected.reason);
+    });
+
+    for (const score of [Number.NaN, Infinity, -Infinity]) {
+      const result = evaluate(scenic(30, 4_500, score));
+      assert.equal(result.selection.selected.candidateId, "boundary-baseline");
+      assert.equal(result.routeDiagnostic.score, null);
+      assert.equal(result.routeDiagnostic.preferredQualityEligible, false);
+      assert.equal(result.routeDiagnostic.timeCommitmentEligible, false);
+      assert.equal(result.selectedDiagnostic?.selectionReason, "BASELINE_FALLBACK");
+    }
+
+    for (const baselineScore of [Number.NaN, Infinity, -Infinity]) {
+      const malformedBaseline = { ...baseline, score: baselineScore };
+      const route = scenic(31, 4_500, 50);
+      const selection = selectRouteCandidate([malformedBaseline, route], allowanceMinutes);
+      const diagnostic = candidateSelectionDiagnostics(
+        [malformedBaseline, route],
+        selection,
+        allowanceMinutes,
+      )[1];
+      assert.equal(selection.selected.candidateId, "boundary-baseline");
+      assert.equal(diagnostic.timeCommitmentEligible, false);
+      assert.equal(diagnostic.baselineScoreImprovement, null);
+    }
+
+    const exactImprovementBaseline = { ...baseline, score: 44 };
+    const exactImprovement = scenic(32, 4_500, 50);
+    assert.equal(
+      selectRouteCandidate([exactImprovementBaseline, exactImprovement], allowanceMinutes).selected
+        .candidateId,
+      "boundary-32",
+    );
+    assert.equal(
+      selectRouteCandidate(
+        [{ ...exactImprovementBaseline, score: 44.001 }, exactImprovement],
+        allowanceMinutes,
+      ).selected.candidateId,
+      "boundary-baseline",
+    );
+
+    const scoreSixtyTarget = scenic(40, 4_500, 60);
+    const scoreFiftyTarget = scenic(41, 4_500, 50);
+    const scoreFiftyMeaningful = scenic(42, 4_499, 50);
+    const scoreFortyNineTarget = scenic(43, 5_400, 49);
+    for (const input of [
+      [baseline, scoreFiftyTarget, scoreSixtyTarget],
+      [scoreSixtyTarget, baseline, scoreFiftyTarget],
+      [scoreFiftyTarget, scoreSixtyTarget, baseline],
+    ])
+      assert.equal(
+        selectRouteCandidate(input, allowanceMinutes).selected.candidateId,
+        "boundary-40",
+      );
+    assert.equal(
+      selectRouteCandidate([baseline, scoreFortyNineTarget, scoreFiftyMeaningful], allowanceMinutes)
+        .selected.candidateId,
+      "boundary-42",
+    );
+    assert.equal(
+      selectRouteCandidate([baseline, scoreFortyNineTarget], allowanceMinutes).selected.candidateId,
+      "boundary-43",
+    );
+  });
+  it("applies the live-shaped balanced quality hierarchy before lower-quality utilisation", () => {
+    const evidence = {
+      natural: 1,
+      historic: 0,
+      cultural: 0,
+      coastal: 0,
+      viewpoint: 0,
+      wildlife: 0,
+      food: 0,
+      otherPoi: 0,
+    };
+    const liveCandidate = (index: number, baseline: number, added: number, score: number) => ({
+      ...candidate(index, baseline + added * 60, score),
+      candidateId: `live-${index}`,
+      source: "scenik" as const,
+      routeShapeEligible: true,
+      evidence,
+    });
+
+    assert.equal(MIN_BALANCED_FALLBACK_SCORE, 50);
+
+    const firstBaseline = 20_000;
+    const onlyLowerTier = selectRouteCandidate(
+      [candidate(0, firstBaseline, 35), liveCandidate(1, firstBaseline, 46, 44)],
+      65,
+    );
+    assert.equal(onlyLowerTier.selected.candidateId, "live-1");
+
+    const secondBaseline = 20_000;
+    const qualityWins = selectRouteCandidate(
+      [
+        candidate(0, secondBaseline, 35),
+        liveCandidate(1, secondBaseline, 61.7, 41),
+        liveCandidate(2, secondBaseline, 41.8, 58),
+      ],
+      65,
+    );
+    assert.equal(qualityWins.selected.candidateId, "live-2");
+    assert.equal(qualityWins.timeTargetOutcome, "MEANINGFUL_FALLBACK");
+
+    const thirdBaseline = 20_000;
+    const floorWins = selectRouteCandidate(
+      [
+        candidate(0, thirdBaseline, 35),
+        liveCandidate(1, thirdBaseline, 82, 49),
+        liveCandidate(2, thirdBaseline, 42, 50),
+      ],
+      120,
+    );
+    assert.equal(floorWins.selected.candidateId, "live-2");
+    assert.equal(floorWins.timeTargetOutcome, "MEANINGFUL_FALLBACK");
+  });
   it("selects the captured safe +135 score-50 time commitment over a score-31 baseline", () => {
     const baselineSeconds = 24_307;
     const evidence = {

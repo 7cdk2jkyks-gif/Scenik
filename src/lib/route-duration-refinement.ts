@@ -885,6 +885,8 @@ export type RouteCandidateForFinalScoring = {
     | "OVER_BUDGET"
     | null;
   scenicWaypoints: ScenicWaypointPlan[];
+  /** Request-local submitted waypoint identities used only for fresh evidence association. */
+  evidenceAssociationWaypoints?: ScenicWaypointPlan[];
   routeShapeEligible: boolean;
   requestedRole?: PositiveAllowanceAttemptRole | null;
   effectiveConstruction?: EffectiveConstructionMetadata | null;
@@ -963,6 +965,11 @@ export function recordRefinedProviderCandidate(input: {
       constructionTargetMinutes: input.constructionTargetMinutes,
       durationTargetClassification,
       scenicWaypoints: [],
+      // Keep construction anchors separate from user-facing stops. Evidence is
+      // recalculated from this response; no parent count or score is transferred.
+      evidenceAssociationWaypoints: input.shapingPlan.waypoints.map((waypoint) => ({
+        ...waypoint,
+      })),
       routeShapeEligible: true,
       requestedRole: null,
       effectiveConstruction: effectiveConstructionMetadata(
@@ -1025,7 +1032,7 @@ export function scoreAndSelectRouteCandidateCollection(input: {
       const evidenceAssociation = safeAssociateEvidenceWithRoute({
         encodedPolyline: candidate.directions.encodedPolyline,
         places: input.evidencePlaces,
-        waypoints: candidate.scenicWaypoints,
+        waypoints: candidate.evidenceAssociationWaypoints ?? candidate.scenicWaypoints,
         proximityMeters: 750,
       });
       const scoreResult = scoreScenicRoute({
@@ -1097,7 +1104,7 @@ export function evaluateRefinedProviderCandidate(input: {
   const evidenceAssociation = safeAssociateEvidenceWithRoute({
     encodedPolyline: input.directions.encodedPolyline,
     places: input.evidencePlaces,
-    waypoints: [],
+    waypoints: input.shapingPlan.waypoints,
     proximityMeters: 750,
   });
   const scoreResult = scoreScenicRoute({

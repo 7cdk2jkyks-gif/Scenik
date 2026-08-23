@@ -79,6 +79,8 @@ export type CandidateSelectionDiagnostic = {
 export const MIN_TARGET_UTILISATION = 0.75;
 /** Evidence-rich fixtures begin around 60; lower target routes are not strong enough to prefer. */
 export const MIN_ACCEPTABLE_TARGET_SCORE = 60;
+/** A verified route at this floor must outrank lower-quality time consumption. */
+export const MIN_BALANCED_FALLBACK_SCORE = 50;
 /** A safe, evidence-backed longer route may honour an explicit time commitment at this floor. */
 export const MIN_TIME_COMMITMENT_SCORE = 40;
 /** A time-commitment fallback must materially improve on the fastest-route Scenic Score. */
@@ -257,12 +259,34 @@ export function selectRouteCandidate<TScore>(
     return value >= MIN_MEANINGFUL_UTILISATION && value < MIN_TARGET_UTILISATION;
   });
   const timeCommitmentTargetCandidates = timeCommitmentCandidates.filter(
-    (candidate) => utilisation(candidate) >= MIN_TARGET_UTILISATION,
+    (candidate) =>
+      candidate.score < MIN_BALANCED_FALLBACK_SCORE &&
+      utilisation(candidate) >= MIN_TARGET_UTILISATION,
   );
   const timeCommitmentMeaningfulCandidates = timeCommitmentCandidates.filter((candidate) => {
     const value = utilisation(candidate);
+    return (
+      candidate.score < MIN_BALANCED_FALLBACK_SCORE &&
+      value >= MIN_MEANINGFUL_UTILISATION &&
+      value < MIN_TARGET_UTILISATION
+    );
+  });
+  const balancedQualityCandidates = timeCommitmentCandidates.filter(
+    (candidate) => candidate.score >= MIN_BALANCED_FALLBACK_SCORE,
+  );
+  const balancedTargetCandidates = balancedQualityCandidates.filter(
+    (candidate) => utilisation(candidate) >= MIN_TARGET_UTILISATION,
+  );
+  const balancedMeaningfulCandidates = balancedQualityCandidates.filter((candidate) => {
+    const value = utilisation(candidate);
     return value >= MIN_MEANINGFUL_UTILISATION && value < MIN_TARGET_UTILISATION;
   });
+  const meaningfulQualityCandidates = [
+    ...meaningfulFallbackCandidates,
+    ...balancedMeaningfulCandidates.filter(
+      (candidate) => !meaningfulFallbackCandidates.includes(candidate),
+    ),
+  ];
   const weakCandidates = safeQualityCandidates.filter((candidate) => {
     const value = utilisation(candidate);
     return (
@@ -313,10 +337,12 @@ export function selectRouteCandidate<TScore>(
       : (() => {
           if (targetBandCandidates.length > 0)
             return [...targetBandCandidates].sort(deterministicTargetSort)[0];
+          if (balancedTargetCandidates.length > 0)
+            return [...balancedTargetCandidates].sort(deterministicFallbackSort)[0];
+          if (meaningfulQualityCandidates.length > 0)
+            return [...meaningfulQualityCandidates].sort(deterministicFallbackSort)[0];
           if (timeCommitmentTargetCandidates.length > 0)
             return [...timeCommitmentTargetCandidates].sort(deterministicFallbackSort)[0];
-          if (meaningfulFallbackCandidates.length > 0)
-            return [...meaningfulFallbackCandidates].sort(deterministicFallbackSort)[0];
           if (timeCommitmentMeaningfulCandidates.length > 0)
             return [...timeCommitmentMeaningfulCandidates].sort(deterministicFallbackSort)[0];
           if (weakCandidates.length > 0)
@@ -329,11 +355,11 @@ export function selectRouteCandidate<TScore>(
       ? "ZERO_TARGET"
       : targetBandCandidates.some((candidate) => candidate.originalIndex === selected.originalIndex)
         ? "TARGET_MET"
-        : timeCommitmentTargetCandidates.some(
+        : [...balancedTargetCandidates, ...timeCommitmentTargetCandidates].some(
               (candidate) => candidate.originalIndex === selected.originalIndex,
             )
           ? "TIME_COMMITMENT_TARGET_FALLBACK"
-          : meaningfulFallbackCandidates.some(
+          : meaningfulQualityCandidates.some(
                 (candidate) => candidate.originalIndex === selected.originalIndex,
               )
             ? "MEANINGFUL_FALLBACK"
@@ -348,7 +374,8 @@ export function selectRouteCandidate<TScore>(
                 : "BASELINE_FALLBACK";
 
   const timeCommitmentTargetSatisfied =
-    !targetBandCandidates.includes(selected) && timeCommitmentTargetCandidates.includes(selected);
+    !targetBandCandidates.includes(selected) &&
+    [...balancedTargetCandidates, ...timeCommitmentTargetCandidates].includes(selected);
 
   return {
     selected,
