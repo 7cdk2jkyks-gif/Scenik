@@ -453,6 +453,8 @@ export const planScenicRoute = createServerFn({ method: "POST" })
             const { runSequentialLongAttempts } = await import("./route-generation-diagnostics");
             const { safeAssociateEvidenceWithRoute } = await import("./route-evidence-association");
             const { scoreScenicRoute: scoreExploredRoute } = await import("./scenic-score");
+            const { GENERIC_SCENIC_TYPES, preferenceFirstSearchAllocation, preferenceSearchTypes } =
+              await import("./journey-preferences");
             const { upgradeOverrunToleranceSeconds } = await import("./route-upgrade");
             const moods = moodIn
               .split(",")
@@ -463,6 +465,12 @@ export const planScenicRoute = createServerFn({ method: "POST" })
               .map((value) => value.trim())
               .filter(Boolean);
             const includedTypes = selectedPlaceTypes(moods, themes);
+            const preferenceTypeGroups = preferenceSearchTypes({ moods, themes });
+            const preferenceRanking = {
+              moodTypes: new Set(preferenceTypeGroups.moodTypes),
+              themeTypes: new Set(preferenceTypeGroups.themeTypes),
+            };
+            const preferredTypes = new Set(preferenceTypeGroups.preferenceTypes);
             if (includedTypes.length > 0) {
               const productionCoordinator = createPositiveAllowanceProductionCoordinator({
                 candidates: rawCandidates,
@@ -549,13 +557,58 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                   ? durationAwareSamples.map((sample) => sample.center)
                   : baselineSamples;
                 corridorSamplesUsed += samples.length;
-                const placeResults = await productionCoordinator.collectPlaces(samples, (center) =>
-                  searchNearbyScenicPlaces({
-                    center,
-                    radiusMeters: stage.radiusMeters,
-                    includedTypes,
-                  }),
+                const initialSearchAllocation = preferenceFirstSearchAllocation({
+                  totalSearches: samples.length,
+                  hasPreferenceTypes: preferenceTypeGroups.preferenceTypes.length > 0,
+                });
+                const preferenceSearchCount = initialSearchAllocation.preferenceSearches;
+                const preferenceResults = preferenceSearchCount
+                  ? await productionCoordinator.collectPlaces(
+                      samples.slice(0, preferenceSearchCount),
+                      (center) =>
+                        searchNearbyScenicPlaces({
+                          center,
+                          radiusMeters: stage.radiusMeters,
+                          includedTypes: preferenceTypeGroups.preferenceTypes,
+                        }),
+                    )
+                  : [];
+                const preferenceEvidenceCount = new Set(
+                  preferenceResults.flatMap((result) =>
+                    result.status === "fulfilled"
+                      ? result.value
+                          .filter(
+                            (place) =>
+                              preferenceRanking.moodTypes.has(place.primaryType) ||
+                              preferenceRanking.themeTypes.has(place.primaryType) ||
+                              place.types.some(
+                                (type) =>
+                                  preferenceRanking.moodTypes.has(type) ||
+                                  preferenceRanking.themeTypes.has(type),
+                              ),
+                          )
+                          .map((place) => place.id)
+                      : [],
+                  ),
+                ).size;
+                const finalSearchAllocation = preferenceFirstSearchAllocation({
+                  totalSearches: samples.length,
+                  hasPreferenceTypes: preferenceTypeGroups.preferenceTypes.length > 0,
+                  preferenceEvidenceFound: preferenceEvidenceCount,
+                });
+                const remainingSearchTypes = finalSearchAllocation.useGenericFallback
+                  ? [...GENERIC_SCENIC_TYPES]
+                  : preferenceTypeGroups.preferenceTypes;
+                const remainingResults = await productionCoordinator.collectPlaces(
+                  samples.slice(preferenceSearchCount),
+                  (center) =>
+                    searchNearbyScenicPlaces({
+                      center,
+                      radiusMeters: stage.radiusMeters,
+                      includedTypes: remainingSearchTypes,
+                    }),
                 );
+                const placeResults = [...preferenceResults, ...remainingResults];
                 const returnedPlaces = placeResults.flatMap((result) =>
                   result.status === "fulfilled" ? result.value : [],
                 );
@@ -567,9 +620,10 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                     target,
                     deterministicallyRankCorridorEvidence(
                       [...(evidenceByTarget.get(target) ?? []), ...result.value],
-                      new Set(includedTypes),
+                      preferredTypes,
                       stage.attemptRoles.find((role) => role.targetExtraMinutes === target)
                         ?.evidencePreference,
+                      preferenceRanking,
                     ).slice(0, 70),
                   );
                 });
@@ -582,7 +636,9 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                 evidenceRecordsReturned += returnedPlaces.length;
                 const rankedPlaces = deterministicallyRankCorridorEvidence(
                   [...uniquePlaces.values(), ...returnedPlaces],
-                  new Set(includedTypes),
+                  preferredTypes,
+                  "preference-match",
+                  preferenceRanking,
                 );
                 uniquePlaces.clear();
                 for (const place of rankedPlaces) {
@@ -1079,7 +1135,8 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                       }
                       const planning = productionCoordinator.prepareRoutePlan({
                         places: evidenceByTarget.get(intendedTargetMinutes) ?? evidencePlaces,
-                        preferredTypes: new Set(includedTypes),
+                        preferredTypes,
+                        preference: preferenceRanking,
                         anchors: planningAnchors,
                         maximumEstimatedDetourMeters:
                           averageMetersPerSecond * stage.planningBudgetMinutes * 60 * 0.95,
@@ -1133,7 +1190,8 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                   const planning = attemptRole
                     ? productionCoordinator.prepareRoutePlan({
                         places: evidenceByTarget.get(stageTargets[0]) ?? evidencePlaces,
-                        preferredTypes: new Set(includedTypes),
+                        preferredTypes,
+                        preference: preferenceRanking,
                         anchors: planningAnchors,
                         maximumEstimatedDetourMeters:
                           averageMetersPerSecond * stage.planningBudgetMinutes * 60 * 0.95,

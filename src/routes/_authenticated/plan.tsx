@@ -11,6 +11,7 @@ import {
   recommendThemesFn,
 } from "@/lib/routes.functions";
 import { reverseGeocodeInBrowser } from "@/lib/google-maps-loader";
+import { SCENIK_MOODS, SCENIK_THEMES } from "@/lib/journey-preferences";
 import {
   saveSearch,
   listSavedSearches,
@@ -434,40 +435,8 @@ export const Route = createFileRoute("/_authenticated/plan")({
   component: PlanPage,
 });
 
-const MOODS = [
-  "Adventurous",
-  "Romantic",
-  "Peaceful",
-  "Curious",
-  "Reflective",
-  "Joyful",
-  "Relaxed",
-  "Energetic",
-  "Nostalgic",
-  "Inspired",
-  "Playful",
-  "Cosy",
-  "Awestruck",
-  "Spontaneous",
-  "Focused",
-];
-const THEMES = [
-  "Coastal",
-  "Mountain",
-  "Forest",
-  "Countryside",
-  "Historic",
-  "Foodie",
-  "Wildlife",
-  "Waterfalls",
-  "Villages",
-  "Scenic Viewpoints",
-  "Dog Friendly",
-  "Lakes & Rivers",
-  "Castles & Ruins",
-  "Art & Culture",
-  "Stargazing",
-];
+const MOODS = [...SCENIK_MOODS];
+const THEMES = [...SCENIK_THEMES];
 
 // Free plan gets the first few of each; Premium unlocks all 15 moods and 15 themes.
 const FREE_MOOD_COUNT = 5;

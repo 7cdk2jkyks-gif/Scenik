@@ -418,8 +418,8 @@ describe("budget-driven corridor exploration", () => {
       "alternate-cluster",
     ).map(({ id }) => id);
     assert.equal(preference[0], "preferred");
-    assert.equal(overall[0], "strong");
-    assert.equal(alternate[0], "zero");
+    assert.equal(overall[0], "preferred");
+    assert.equal(alternate[0], "preferred");
     for (const permutation of [
       places,
       [...places].reverse(),
@@ -430,6 +430,35 @@ describe("budget-driven corridor exploration", () => {
           ({ id }) => id,
         ),
         preference,
+      );
+    }
+  });
+
+  it("ranks combined, theme, mood and generic evidence deterministically", () => {
+    const places = [
+      { ...place("generic", 0, 4, "park"), rating: 5, userRatingCount: 1000 },
+      { ...place("mood", 0, 3, "hiking_area"), rating: 4, userRatingCount: 20 },
+      { ...place("theme", 0, 2, "woods"), rating: 4, userRatingCount: 20 },
+      {
+        ...place("both", 0, 1, "woods"),
+        types: ["woods", "hiking_area"],
+        rating: 3,
+        userRatingCount: 1,
+      },
+    ];
+    const preference = {
+      moodTypes: new Set(["hiking_area"]),
+      themeTypes: new Set(["woods"]),
+    };
+    for (const order of [places, [...places].reverse()]) {
+      assert.deepEqual(
+        deterministicallyRankCorridorEvidence(
+          order,
+          new Set(["hiking_area", "woods"]),
+          "preference-match",
+          preference,
+        ).map(({ id }) => id),
+        ["both", "theme", "mood", "generic"],
       );
     }
   });
@@ -1791,10 +1820,10 @@ describe("budget-driven corridor exploration", () => {
             reason: null,
             budget: false,
             selected: false,
-            waypointCount: 1,
-            form: "one-waypoint",
-            progress: "middle",
-            orientation: "right",
+            waypointCount: 2,
+            form: "two-waypoint-arc",
+            progress: "distributed",
+            orientation: "alternating-mixed",
           },
           {
             added: 183.1,
@@ -1805,7 +1834,7 @@ describe("budget-driven corridor exploration", () => {
             waypointCount: 2,
             form: "two-waypoint-arc",
             progress: "distributed",
-            orientation: "left",
+            orientation: "alternating-mixed",
           },
         ],
       );
@@ -1817,7 +1846,7 @@ describe("budget-driven corridor exploration", () => {
       );
       assert.equal(sixtyFiveMeaningful?.scenicScore, 60);
       assert.equal(sixtyFiveMeaningful?.evidenceEligible, true);
-      assert.equal(sixtyFiveUpper?.scenicScore, 46);
+      assert.equal(sixtyFiveUpper?.scenicScore, 53);
       assert.equal(sixtyFiveUpper?.evidenceEligible, true);
       assert.equal(sixtyFiveUpper?.duplicateEligible, true);
       assert.equal(sixtyFiveUpper?.budgetEligible, false);

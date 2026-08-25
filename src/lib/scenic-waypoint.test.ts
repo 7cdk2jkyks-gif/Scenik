@@ -120,6 +120,47 @@ describe("scenic waypoint planning", () => {
     );
   });
 
+  it("sanitizes hostile ranking metrics and resolves exact ties only by stable identity", () => {
+    const anchors = [
+      { lat: 0, lng: 0 },
+      { lat: 0, lng: 1 },
+    ];
+    const placeAt = (
+      id: string,
+      rating: number,
+      userRatingCount: number,
+      primaryType = "park",
+    ) => ({
+      id,
+      lat: 0.01,
+      lng: 0.5,
+      primaryType,
+      types: [primaryType],
+      rating,
+      userRatingCount,
+    });
+    const hostile = [
+      placeAt("negative-rating", -1, 10),
+      placeAt("too-high-rating", 5.0001, 10),
+      placeAt("nan-rating", Number.NaN, 10),
+      placeAt("positive-infinity-rating", Number.POSITIVE_INFINITY, 10),
+      placeAt("negative-infinity-rating", Number.NEGATIVE_INFINITY, 10),
+      placeAt("negative-reviews", 0, -1),
+      placeAt("extreme-reviews", 0, Number.MAX_SAFE_INTEGER),
+      placeAt("nan-reviews", 0, Number.NaN),
+      placeAt("positive-infinity-reviews", 0, Number.POSITIVE_INFINITY),
+      placeAt("negative-infinity-reviews", 0, Number.NEGATIVE_INFINITY),
+      placeAt("fractional-reviews", 0, 10.9),
+      placeAt("valid-five", 5, 0),
+    ];
+    for (const order of [hostile, [...hostile].reverse()])
+      assert.equal(planScenicWaypoint(order, anchors, 10_000)?.id, "valid-five");
+
+    const tied = [placeAt("stable-b", 4, 20, "museum"), placeAt("stable-a", 4, 20, "park")];
+    for (const order of [tied, [...tied].reverse()])
+      assert.equal(planScenicWaypoint(order, anchors, 10_000)?.id, "stable-a");
+  });
+
   it("does not route through separate Place IDs at effectively the same waypoint", () => {
     const plans = planScenicWaypoints(
       [

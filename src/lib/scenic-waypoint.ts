@@ -1,3 +1,9 @@
+import {
+  classifyPlacePreferenceSupport,
+  GENERIC_SCENIC_TYPES,
+  preferenceSearchTypes,
+} from "./journey-preferences";
+
 export type LatLng = { lat: number; lng: number };
 
 export function isValidLatLng(value: unknown): value is LatLng {
@@ -134,55 +140,9 @@ const TYPE_REASON: Record<string, string> = {
   dog_park: "Dog-friendly park",
 };
 
-const THEME_TYPES: Record<string, string[]> = {
-  Historic: ["historical_place", "historical_landmark", "castle", "history_museum", "museum"],
-  Forest: ["woods", "nature_preserve", "national_park", "state_park"],
-  Coastal: ["beach", "marina"],
-  Villages: ["locality"],
-  "Scenic Viewpoints": ["scenic_spot", "observation_deck"],
-  Countryside: ["park", "nature_preserve", "state_park"],
-  Mountain: ["scenic_spot", "national_park", "hiking_area"],
-  Waterfalls: ["scenic_spot", "nature_preserve"],
-  "Lakes & Rivers": ["lake", "river", "park", "nature_preserve", "marina"],
-  "Castles & Ruins": ["castle", "historical_place", "historical_landmark"],
-  "Art & Culture": ["cultural_landmark", "museum", "art_gallery"],
-  Wildlife: ["wildlife_refuge", "wildlife_park", "nature_preserve"],
-  Stargazing: ["scenic_spot", "observation_deck", "national_park"],
-  Foodie: ["farmers_market", "winery"],
-  "Dog Friendly": ["dog_park", "park"],
-};
-
-const MOOD_TYPES: Record<string, string[]> = {
-  Romantic: ["garden", "botanical_garden", "park", "marina"],
-  Peaceful: ["park", "garden", "nature_preserve"],
-  Relaxed: ["park", "garden", "nature_preserve"],
-  Reflective: ["garden", "park", "historical_place"],
-  Cosy: ["garden", "park"],
-  Adventurous: ["hiking_area", "scenic_spot", "national_park"],
-  Awestruck: ["scenic_spot", "observation_deck", "national_park"],
-};
-
 export function selectedPlaceTypes(moods: string[], themes: string[]): string[] {
-  const preferenceTypes = [
-    ...themes.flatMap((theme) => THEME_TYPES[theme] ?? []),
-    ...moods.flatMap((mood) => MOOD_TYPES[mood] ?? []),
-  ];
-  const coreEvidenceTypes = [
-    "park",
-    "nature_preserve",
-    "scenic_spot",
-    "tourist_attraction",
-    "museum",
-    "beach",
-    "lake",
-    "river",
-    "woods",
-    "marina",
-    "historical_place",
-    "locality",
-    "national_park",
-  ];
-  return [...new Set([...preferenceTypes.slice(0, 7), ...coreEvidenceTypes])].slice(0, 20);
+  const { preferenceTypes } = preferenceSearchTypes({ moods, themes });
+  return [...new Set([...preferenceTypes.slice(0, 7), ...GENERIC_SCENIC_TYPES])].slice(0, 20);
 }
 
 export function haversineDistanceMeters(a: LatLng, b: LatLng): number {
@@ -306,7 +266,20 @@ export function planScenicWaypoint(
   places: ScenicPlace[],
   anchors: LatLng[],
   maximumEstimatedDetourMeters: number,
+  preference?: { moodTypes: ReadonlySet<string>; themeTypes: ReadonlySet<string> },
 ): ScenicWaypointPlan | null {
+  // This is deliberately above any realistic provider count while preventing
+  // malformed finite values from dominating a request-local ranking.
+  const maximumSafeReviewCount = 100_000_000;
+  const rankingRating = (value: number | undefined) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 5 ? value : -1;
+  const rankingReviewCount = (value: number | undefined) =>
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= maximumSafeReviewCount
+      ? Math.floor(value)
+      : -1;
   const ranked = places
     .flatMap((place) => {
       const reasonType = [place.primaryType, ...place.types].find((type) => TYPE_REASON[type]);
@@ -336,12 +309,22 @@ export function planScenicWaypoint(
           ]
         : [];
     })
-    .sort(
-      (a, b) =>
+    .sort((a, b) => {
+      const tierDifference = preference
+        ? classifyPlacePreferenceSupport(a, preference).tier -
+          classifyPlacePreferenceSupport(b, preference).tier
+        : 0;
+      const ratingDifference = rankingRating(b.rating) - rankingRating(a.rating);
+      const reviewDifference =
+        rankingReviewCount(b.userRatingCount) - rankingReviewCount(a.userRatingCount);
+      return (
+        tierDifference ||
+        ratingDifference ||
+        reviewDifference ||
         a.estimatedDetourMeters - b.estimatedDetourMeters ||
-        a.reason.localeCompare(b.reason) ||
-        a.id.localeCompare(b.id),
-    );
+        a.id.localeCompare(b.id)
+      );
+    });
   return ranked[0] ?? null;
 }
 
@@ -364,6 +347,7 @@ export function planScenicWaypointsWithDiagnostics(
   anchors: LatLng[],
   maximumEstimatedDetourMeters: number,
   maximumPlans: number,
+  preference?: { moodTypes: ReadonlySet<string>; themeTypes: ReadonlySet<string> },
 ): ScenicWaypointPlanningDiagnostics {
   const plans: ScenicWaypointPlan[] = [];
   const remaining = [...places];
@@ -383,7 +367,7 @@ export function planScenicWaypointsWithDiagnostics(
     return minimumDetour > maximumEstimatedDetourMeters;
   }).length;
   while (plans.length < maximumPlans) {
-    const plan = planScenicWaypoint(remaining, anchors, maximumEstimatedDetourMeters);
+    const plan = planScenicWaypoint(remaining, anchors, maximumEstimatedDetourMeters, preference);
     if (!plan) break;
     plans.push(plan);
     for (let index = remaining.length - 1; index >= 0; index -= 1) {

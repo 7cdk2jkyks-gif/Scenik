@@ -140,4 +140,63 @@ describe("scoreScenicRoute input sensitivity", () => {
     const second = scoreScenicRoute({ ...baseInput, directions: direct });
     assert.deepEqual(first, second);
   });
+
+  it("treats unknown, whitespace and hostile preference values exactly like no preference", () => {
+    const none = scoreScenicRoute({ ...baseInput, mood: "", theme: "", directions: direct });
+    for (const preferences of [
+      { mood: "malformed", theme: "" },
+      { mood: "  , unknown ", theme: "not-a-theme, " },
+      { mood: { hostile: true }, theme: Number.NaN },
+    ]) {
+      const actual = scoreScenicRoute({
+        ...baseInput,
+        ...(preferences as unknown as { mood: string; theme: string }),
+        directions: direct,
+      });
+      assert.deepEqual(actual, none);
+    }
+  });
+
+  it("canonicalizes mixed and differently-cased valid scorer preferences", () => {
+    const valid = scoreScenicRoute({
+      ...baseInput,
+      mood: "Peaceful",
+      theme: "Forest",
+      directions: direct,
+    });
+    const mixed = scoreScenicRoute({
+      ...baseInput,
+      mood: "unknown, peaceful",
+      theme: "FOREST, malformed",
+      directions: direct,
+    });
+    assert.deepEqual(mixed, valid);
+  });
+
+  it("does not fabricate evidence support for a known search-neutral mood", () => {
+    const evidence = {
+      natural: 9,
+      historic: 9,
+      cultural: 9,
+      coastal: 9,
+      viewpoint: 9,
+      wildlife: 9,
+      food: 9,
+      otherPoi: 9,
+    };
+    const withoutEvidence = scoreScenicRoute({
+      ...baseInput,
+      mood: "Joyful",
+      theme: "",
+      directions: direct,
+    });
+    const withEvidence = scoreScenicRoute({
+      ...baseInput,
+      mood: "Joyful",
+      theme: "",
+      directions: direct,
+      evidence,
+    });
+    assert.equal(withEvidence.breakdown.mood_match, withoutEvidence.breakdown.mood_match);
+  });
 });

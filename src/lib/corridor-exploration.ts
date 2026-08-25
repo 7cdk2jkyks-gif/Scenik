@@ -440,6 +440,7 @@ export function deterministicallyRankCorridorEvidence(
   places: ScenicPlace[],
   preferredTypes: ReadonlySet<string> = new Set(),
   evidencePreference: PositiveAllowanceAttemptRole["evidencePreference"] = "preference-match",
+  preference?: { moodTypes: ReadonlySet<string>; themeTypes: ReadonlySet<string> },
 ): ScenicPlace[] {
   return [...places].sort((a, b) => {
     const relevance = (place: ScenicPlace) =>
@@ -450,17 +451,21 @@ export function deterministicallyRankCorridorEvidence(
     const ratingDifference = (validRating(b.rating) ?? -1) - (validRating(a.rating) ?? -1);
     const reviewDifference =
       (validReviewCount(b.userRatingCount) ?? -1) - (validReviewCount(a.userRatingCount) ?? -1);
-    const preferenceDifference = relevance(b) - relevance(a);
+    const supportTier = (place: ScenicPlace) => {
+      if (!preference) return relevance(place) ? 0 : 3;
+      const types = [place.primaryType, ...place.types];
+      const mood = types.some((type) => preference.moodTypes.has(type));
+      const theme = types.some((type) => preference.themeTypes.has(type));
+      return mood && theme ? 0 : theme ? 1 : mood ? 2 : 3;
+    };
+    const preferenceDifference = supportTier(a) - supportTier(b);
     const roleDifference =
-      evidencePreference === "overall-scenic"
-        ? ratingDifference || reviewDifference || preferenceDifference
-        : evidencePreference === "alternate-cluster"
-          ? relevance(a) - relevance(b) || a.primaryType.localeCompare(b.primaryType)
-          : preferenceDifference || ratingDifference || reviewDifference;
+      evidencePreference === "alternate-cluster" ? a.primaryType.localeCompare(b.primaryType) : 0;
     return (
-      roleDifference ||
+      preferenceDifference ||
       ratingDifference ||
       reviewDifference ||
+      roleDifference ||
       a.primaryType.localeCompare(b.primaryType) ||
       a.id.localeCompare(b.id)
     );
@@ -685,6 +690,7 @@ export function buildCorridorPlans(input: {
   attemptedKinds?: ReadonlySet<ScenicCorridorKind>;
   targetDetourMeters?: number[];
   attemptRole?: PositiveAllowanceAttemptRole;
+  preference?: { moodTypes: ReadonlySet<string>; themeTypes: ReadonlySet<string> };
 }): {
   plans: ScenicCorridorPlan[];
   considered: number;
@@ -697,6 +703,7 @@ export function buildCorridorPlans(input: {
     input.anchors,
     input.maximumEstimatedDetourMeters,
     input.places.length,
+    input.preference,
   );
   const groups = new Map<ScenicCorridorKind, ScenicWaypointPlan[]>();
   for (const waypoint of planning.plans) {
@@ -845,12 +852,14 @@ export function prepareRoleSpecificCorridorPlan(input: {
   attemptedKinds: ReadonlySet<ScenicCorridorKind>;
   targetDetourMeters: number[];
   attemptRole: PositiveAllowanceAttemptRole;
+  preference?: { moodTypes: ReadonlySet<string>; themeTypes: ReadonlySet<string> };
 }): ReturnType<typeof buildCorridorPlans> {
   return buildCorridorPlans({
     places: deterministicallyRankCorridorEvidence(
       input.places,
       input.preferredTypes,
       input.attemptRole.evidencePreference,
+      input.preference,
     ),
     anchors: input.anchors,
     maximumEstimatedDetourMeters: input.maximumEstimatedDetourMeters,
@@ -859,6 +868,7 @@ export function prepareRoleSpecificCorridorPlan(input: {
     attemptedKinds: input.attemptedKinds,
     targetDetourMeters: input.targetDetourMeters,
     attemptRole: input.attemptRole,
+    preference: input.preference,
   });
 }
 

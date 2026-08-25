@@ -1,5 +1,10 @@
 import type { ComputedDirections } from "./google-maps.server";
 import { EMPTY_SCENIC_EVIDENCE, type ScenicEvidenceCounts } from "./scenic-waypoint";
+import {
+  canonicalEvidenceSupportCounts,
+  canonicalMoods,
+  canonicalThemes,
+} from "./journey-preferences";
 
 export const SCENIC_BADGES = [
   "Hidden Gem",
@@ -70,31 +75,7 @@ export function evidenceSupportCounts(input: {
   moods: string[];
   themes: string[];
 }) {
-  const { evidence, moods, themes } = input;
-  const theme = themes.reduce((sum, selectedTheme) => {
-    if (["Historic", "Castles & Ruins"].includes(selectedTheme)) return sum + evidence.historic;
-    if (selectedTheme === "Art & Culture") return sum + evidence.cultural + evidence.historic * 0.5;
-    if (["Coastal", "Lakes & Rivers", "Waterfalls"].includes(selectedTheme))
-      return sum + evidence.coastal + evidence.natural * 0.5;
-    if (["Forest", "Countryside", "Mountain", "Dog Friendly"].includes(selectedTheme))
-      return sum + evidence.natural;
-    if (["Scenic Viewpoints", "Stargazing"].includes(selectedTheme))
-      return sum + evidence.viewpoint;
-    if (selectedTheme === "Wildlife") return sum + evidence.wildlife + evidence.natural * 0.25;
-    if (selectedTheme === "Foodie") return sum + evidence.food;
-    if (selectedTheme === "Villages") return sum + evidence.otherPoi;
-    return sum;
-  }, 0);
-  const mood = moods.reduce((sum, selectedMood) => {
-    if (["Peaceful", "Relaxed", "Reflective", "Cosy", "Romantic"].includes(selectedMood))
-      return sum + evidence.natural + evidence.coastal + evidence.historic * 0.4;
-    if (["Adventurous", "Awestruck", "Energetic"].includes(selectedMood))
-      return sum + evidence.viewpoint + evidence.natural * 0.5 + evidence.wildlife * 0.5;
-    if (["Curious", "Inspired", "Nostalgic"].includes(selectedMood))
-      return sum + evidence.historic + evidence.cultural;
-    return sum;
-  }, 0);
-  return { natural: evidence.natural, theme, mood };
+  return canonicalEvidenceSupportCounts(input);
 }
 
 type CategoryValues = Pick<
@@ -133,7 +114,8 @@ function haversineMeters(a: { lat: number; lng: number }, b: { lat: number; lng:
   return 6_371_000 * 2 * Math.asin(Math.sqrt(h));
 }
 
-function selections(value: string): string[] {
+function selections(value: unknown): string[] {
+  if (typeof value !== "string") return [];
   return value
     .split(",")
     .map((item) => item.trim())
@@ -180,8 +162,8 @@ export function scoreScenicRoute(input: {
   evidence?: ScenicEvidenceCounts;
   fastestDurationSeconds?: number;
 }): ScenicScoreResult {
-  const moods = selections(input.mood);
-  const themes = selections(input.theme);
+  const moods = canonicalMoods(selections(input.mood));
+  const themes = canonicalThemes(selections(input.theme));
   const directDistance = Math.max(1, haversineMeters(input.start, input.end));
   const detourRatio = Math.max(1, input.directions.distanceMeters / directDistance);
   const routeKm = Math.max(1, input.directions.distanceMeters / 1000);
