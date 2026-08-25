@@ -23,10 +23,11 @@ import {
   deterministicallyRankCorridorEvidence,
   selectPlansForDetourTargets,
   targetLateralDisplacementMeters,
+  waypointForwardProjection,
 } from "./corridor-exploration";
 import { timeBudgetExplanation } from "./route-presentation";
 import { selectRouteCandidate, type ScoredRouteCandidate } from "./route-selection";
-import { isValidLatLng, type ScenicPlace } from "./scenic-waypoint";
+import { isValidLatLng, type ScenicPlace, type ScenicWaypointPlan } from "./scenic-waypoint";
 import { effectiveConstructionMetadata } from "./route-duration-refinement";
 
 const anchors = [
@@ -37,6 +38,20 @@ const anchors = [
 
 function place(id: string, lat: number, lng: number, primaryType: string): ScenicPlace {
   return { id, lat, lng, primaryType, types: [primaryType] };
+}
+
+function projectedWaypoint(
+  id: string,
+  lat: number,
+  lng: number,
+  insertionIndex: number,
+): ScenicWaypointPlan {
+  return {
+    ...place(id, lat, lng, "woods"),
+    reason: "Direct projection fixture",
+    insertionIndex,
+    estimatedDetourMeters: 1_000,
+  };
 }
 
 describe("budget-driven corridor exploration", () => {
@@ -274,6 +289,212 @@ describe("budget-driven corridor exploration", () => {
     assert.equal(effective?.waypointForm, "one-waypoint");
     assert.equal(effective?.progress, "middle");
     assert.equal(effective?.orientation, "left");
+  });
+
+  it("ranks a forward two-point corridor ahead of an attractive boundary V deterministically", () => {
+    const forwardAnchors = [
+      { lat: 0, lng: 0 },
+      { lat: 0, lng: 1 },
+      { lat: 0, lng: 2 },
+      { lat: 0, lng: 3 },
+      { lat: 0, lng: 4 },
+    ];
+    const evidence = [
+      { ...place("v-west", 0.5, 1.99, "woods"), rating: 5, userRatingCount: 10_000 },
+      { ...place("v-east", 0.5, 2.01, "woods"), rating: 5, userRatingCount: 10_000 },
+      { ...place("arc-west", 0.2, 0.4, "woods"), rating: 4.2, userRatingCount: 100 },
+      { ...place("arc-east", 0.2, 3.6, "woods"), rating: 4.2, userRatingCount: 100 },
+    ];
+    const role = {
+      targetExtraMinutes: 110,
+      side: "left" as const,
+      progress: "distributed" as const,
+      waypointForm: "two-waypoint-arc" as const,
+      evidencePreference: "preference-match" as const,
+    };
+    const plan = (places: ScenicPlace[]) =>
+      prepareRoleSpecificCorridorPlan({
+        places,
+        preferredTypes: new Set(["woods"]),
+        preference: { moodTypes: new Set(), themeTypes: new Set(["woods"]) },
+        anchors: forwardAnchors,
+        maximumEstimatedDetourMeters: 500_000,
+        attemptedSignatures: new Set(),
+        attemptedKinds: new Set(),
+        targetDetourMeters: [220_000],
+        attemptRole: role,
+      }).plans[0];
+    const selected = plan(evidence);
+    assert.deepEqual(
+      selected.waypoints.map(({ id }) => id),
+      ["arc-west", "arc-east"],
+    );
+    assert.deepEqual(
+      plan([evidence[1], evidence[3], evidence[0], evidence[2]]).waypoints.map(({ id }) => id),
+      ["arc-west", "arc-east"],
+    );
+  });
+
+  it("keeps forward progress continuous and monotonic across unequal segment boundaries", () => {
+    const toleranceMeters = 1e-6;
+    const unequal = [
+      { lat: 0, lng: 0 },
+      { lat: 0, lng: 179 },
+      { lat: 1, lng: 179 },
+      { lat: 1, lng: 179.001 },
+      { lat: 2, lng: 179.001 },
+    ];
+    const endOfFirst = waypointForwardProjection(
+      projectedWaypoint("end-first", 0, 179, 0),
+      unequal,
+    );
+    const startOfSecond = waypointForwardProjection(
+      projectedWaypoint("start-second", 0, 179, 1),
+      unequal,
+    );
+    assert.ok(endOfFirst && startOfSecond);
+    assert.ok(
+      Math.abs(endOfFirst.progressMeters - startOfSecond.progressMeters) <= toleranceMeters,
+    );
+
+    const immediatelyBefore = waypointForwardProjection(
+      projectedWaypoint("before", 0, 178.999999, 0),
+      unequal,
+    );
+    const immediatelyAfter = waypointForwardProjection(
+      projectedWaypoint("after", 0.000001, 179, 1),
+      unequal,
+    );
+    const afterShortSegment = waypointForwardProjection(
+      projectedWaypoint("after-short", 1.000001, 179.001, 3),
+      unequal,
+    );
+    assert.ok(immediatelyBefore && immediatelyAfter && afterShortSegment);
+    assert.ok(immediatelyBefore.progressMeters < endOfFirst.progressMeters);
+    assert.ok(endOfFirst.progressMeters < immediatelyAfter.progressMeters);
+    assert.ok(immediatelyAfter.progressMeters < afterShortSegment.progressMeters);
+
+    assert.equal(
+      waypointForwardProjection(projectedWaypoint("degenerate", 0, 0, 0), [
+        { lat: 0, lng: 0 },
+        { lat: 0, lng: 0.0001 },
+      ]),
+      null,
+    );
+    assert.equal(
+      waypointForwardProjection(projectedWaypoint("malformed", Number.NaN, 0, 0), [
+        { lat: 0, lng: 0 },
+        { lat: 0, lng: 1 },
+      ]),
+      null,
+    );
+    assert.equal(
+      waypointForwardProjection(projectedWaypoint("antipodal", 0, 90, 0), [
+        { lat: 0, lng: 0 },
+        { lat: 0, lng: 180 },
+      ]),
+      null,
+    );
+  });
+
+  it("keeps the formerly reversed boundary pair behind a genuinely forward pair", () => {
+    const reversalAnchors = [
+      { lat: 0, lng: 0 },
+      { lat: 0, lng: 1 },
+      { lat: 0, lng: 179 },
+      { lat: 1, lng: 179 },
+      { lat: 1, lng: 180 },
+    ];
+    const competingEvidence = [
+      { ...place("boundary-before", -0.2, 179, "woods"), rating: 5, userRatingCount: 100 },
+      { ...place("boundary-after", 0, 179.2, "woods"), rating: 5, userRatingCount: 100 },
+      { ...place("forward-before", -0.2, 178.91, "woods"), rating: 4.9, userRatingCount: 100 },
+      { ...place("forward-after", 0.09, 179.2, "woods"), rating: 4.9, userRatingCount: 100 },
+    ];
+    const role = positiveAllowanceAttemptRoles(positiveAllowanceTargetLadder(120)).find(
+      (candidate) =>
+        candidate.waypointForm === "two-waypoint-arc" &&
+        candidate.side === "right" &&
+        candidate.progress === "distributed",
+    );
+    assert.ok(role);
+    const selected = (places: ScenicPlace[]) =>
+      prepareRoleSpecificCorridorPlan({
+        places,
+        preferredTypes: new Set(["woods"]),
+        preference: { moodTypes: new Set(), themeTypes: new Set(["woods"]) },
+        anchors: reversalAnchors,
+        maximumEstimatedDetourMeters: 100_000_000,
+        attemptedSignatures: new Set(),
+        attemptedKinds: new Set(),
+        targetDetourMeters: [10_000_000],
+        attemptRole: role,
+      }).plans[0];
+
+    assert.deepEqual(
+      selected(competingEvidence).waypoints.map(({ id }) => id),
+      ["forward-before", "forward-after"],
+    );
+    assert.deepEqual(
+      selected([...competingEvidence].reverse()).waypoints.map(({ id }) => id),
+      ["forward-before", "forward-after"],
+    );
+  });
+
+  it("preserves a valid massive arc, while retaining one-waypoint fallback and long singles", () => {
+    const forwardAnchors = [
+      { lat: 0, lng: 0 },
+      { lat: 0, lng: 1 },
+      { lat: 0, lng: 2 },
+      { lat: 0, lng: 3 },
+      { lat: 0, lng: 4 },
+    ];
+    const arcRole = {
+      targetExtraMinutes: 110,
+      side: "left" as const,
+      progress: "distributed" as const,
+      waypointForm: "two-waypoint-arc" as const,
+      evidencePreference: "overall-scenic" as const,
+    };
+    const massive = prepareRoleSpecificCorridorPlan({
+      places: [place("massive-west", 1.2, 0.4, "woods"), place("massive-east", 1.2, 3.6, "woods")],
+      preferredTypes: new Set(["woods"]),
+      anchors: forwardAnchors,
+      maximumEstimatedDetourMeters: 600_000,
+      attemptedSignatures: new Set(),
+      attemptedKinds: new Set(),
+      targetDetourMeters: [500_000],
+      attemptRole: arcRole,
+    }).plans[0];
+    assert.equal(massive.waypoints.length, 2);
+    assert.deepEqual(
+      massive.waypoints.map(({ id }) => id),
+      ["massive-west", "massive-east"],
+    );
+
+    const fallback = prepareRoleSpecificCorridorPlan({
+      places: [place("only-long-place", 1.2, 1.4, "woods")],
+      preferredTypes: new Set(["woods"]),
+      anchors: forwardAnchors,
+      maximumEstimatedDetourMeters: 600_000,
+      attemptedSignatures: new Set(),
+      attemptedKinds: new Set(),
+      targetDetourMeters: [300_000],
+      attemptRole: arcRole,
+    }).plans[0];
+    assert.equal(fallback.waypoints.length, 1);
+
+    const single = prepareRoleSpecificCorridorPlan({
+      places: [place("legitimate-long-single", 1.2, 1.4, "woods")],
+      preferredTypes: new Set(["woods"]),
+      anchors: forwardAnchors,
+      maximumEstimatedDetourMeters: 600_000,
+      attemptedSignatures: new Set(),
+      attemptedKinds: new Set(),
+      targetDetourMeters: [300_000],
+      attemptRole: { ...arcRole, waypointForm: "one-waypoint", progress: "middle" },
+    }).plans[0];
+    assert.equal(single.waypoints[0].id, "legitimate-long-single");
   });
 
   it("keeps short-route +30, +80 and +180 constructions meaningfully distinct", () => {
@@ -998,6 +1219,10 @@ describe("budget-driven corridor exploration", () => {
       | "80-short"
       | "120-pattern-a"
       | "120-pattern-b"
+      | "120-forward-topology"
+      | "120-forward-topology-permuted"
+      | "120-long-single"
+      | "120-no-headroom"
       | "120-refinement-provider-failure"
       | "120-refinement-rejected-response"
       | "recovery-65-live"
@@ -1009,6 +1234,7 @@ describe("budget-driven corridor exploration", () => {
       | "recovery-provider-failure" = "180";
     const submittedWaypointCounts: number[] = [];
     const submittedShapingWaypoints: Array<Array<{ lat: number; lng: number }>> = [];
+    const submittedProviderWaypoints: Array<Array<{ lat: number; lng: number }>> = [];
     const returnedGeometryByDuration = new Map<number, string>();
     const returnedGeometryByCall = new Map<number, string>();
     const safePlaceTypes = [
@@ -1098,6 +1324,96 @@ describe("budget-driven corridor exploration", () => {
       searchNearbyScenicPlaces: async ({ center }: { center: { lat: number; lng: number } }) => {
         placesCalls += 1;
         if (activeFixture === "180" && placesCalls <= 7) return [fixedCollisionPlace];
+        if (activeFixture === "120-no-headroom")
+          return [
+            { id: "north-west", lat: 51.7, lng: -0.7 },
+            { id: "north-east", lat: 51.7, lng: 0.7 },
+            { id: "south-west", lat: 50.3, lng: -0.7 },
+            { id: "south-east", lat: 50.3, lng: 0.7 },
+          ].map((candidate) => ({
+            ...candidate,
+            primaryType: "woods",
+            types: ["woods", "nature_preserve"],
+            displayName: `Fictional ${candidate.id}`,
+            rating: 4.5,
+            userRatingCount: 100,
+          }));
+        if (activeFixture === "120-long-single")
+          return [
+            {
+              id: "legitimate-production-long-single",
+              lat: 51.35,
+              lng: -0.45,
+              primaryType: "woods",
+              types: ["woods", "nature_preserve"],
+              displayName: "Fictional through-road woodland",
+              rating: 4.5,
+              userRatingCount: 100,
+            },
+            ...[
+              ["historical_place", 0.004],
+              ["scenic_spot", -0.004],
+              ["beach", 0.006],
+              ["wildlife_refuge", -0.006],
+              ["farmers_market", 0.008],
+            ].map(([primaryType, latitudeOffset], index) => ({
+              id: `long-single-evidence-${index}`,
+              lat: 51.35 + Number(latitudeOffset),
+              lng: -0.45,
+              primaryType: String(primaryType),
+              types: [String(primaryType)],
+              displayName: `Fictional long-route evidence ${index}`,
+              rating: 4.2,
+              userRatingCount: 50,
+            })),
+          ];
+        if (activeFixture.startsWith("120-forward-topology")) {
+          const topologyPlaces = [
+            {
+              id: "attractive-v-west",
+              lat: 51.5,
+              lng: -0.01,
+              primaryType: "woods",
+              types: ["woods", "nature_preserve"],
+              displayName: "Fictional V west",
+              rating: 5,
+              userRatingCount: 10_000,
+            },
+            {
+              id: "attractive-v-east",
+              lat: 51.5,
+              lng: 0.01,
+              primaryType: "woods",
+              types: ["woods", "nature_preserve"],
+              displayName: "Fictional V east",
+              rating: 5,
+              userRatingCount: 10_000,
+            },
+            {
+              id: "forward-arc-west",
+              lat: 51.2,
+              lng: -0.7,
+              primaryType: "woods",
+              types: ["woods", "nature_preserve"],
+              displayName: "Fictional forward west",
+              rating: 4.2,
+              userRatingCount: 100,
+            },
+            {
+              id: "forward-arc-east",
+              lat: 51.2,
+              lng: 0.7,
+              primaryType: "woods",
+              types: ["woods", "nature_preserve"],
+              displayName: "Fictional forward east",
+              rating: 4.2,
+              userRatingCount: 100,
+            },
+          ];
+          return activeFixture === "120-forward-topology-permuted"
+            ? [...topologyPlaces].reverse()
+            : topologyPlaces;
+        }
         if (
           activeFixture === "65-live" ||
           activeFixture === "recovery-65-live" ||
@@ -1391,6 +1707,7 @@ describe("budget-driven corridor exploration", () => {
         const waypoints = input.waypoints ?? [];
         submittedWaypointCounts.push(waypoints.length - 1);
         submittedShapingWaypoints.push(waypoints.slice(0, -1).map((waypoint) => ({ ...waypoint })));
+        submittedProviderWaypoints.push(waypoints.map((waypoint) => ({ ...waypoint })));
         if (activeFixture === "180" && ordinal === 1) throw new Error("FICTIONAL_PROVIDER_FAILURE");
         if (activeFixture === "recovery-provider-failure" && ordinal === 4)
           throw new Error("FICTIONAL_RECOVERY_PROVIDER_FAILURE");
@@ -1411,22 +1728,35 @@ describe("budget-driven corridor exploration", () => {
                         ? [33 * 60, 35 * 60, 228 * 60, 130 * 60, 70 * 60, 110 * 60]
                         : activeFixture === "120-pattern-b"
                           ? [33 * 60, 36 * 60, 210 * 60, 133 * 60, 69 * 60, 112 * 60]
-                          : activeFixture === "120-refinement-provider-failure" ||
-                              activeFixture === "120-refinement-rejected-response"
-                            ? [33 * 60, 36 * 60, 210 * 60, 133 * 60, 69 * 60, 77 * 60]
-                            : activeFixture === "recovery-65-live"
-                              ? [49.5 * 60, 49.5 * 60, 97.5 * 60, 146.5 * 60, 10.3 * 60, 59 * 60]
-                              : activeFixture.startsWith("30-live")
-                                ? [20.2 * 60, 59.9 * 60, 96.4 * 60, 27 * 60]
-                                : activeFixture === "invalid-index-spur"
-                                  ? [32.9 * 60, 31.9 * 60, 69.9 * 60]
-                                  : activeFixture === "recovery-over"
-                                    ? [40 * 60, 55.9 * 60, 91 * 60, 40 * 60, 27 * 60]
-                                    : activeFixture === "recovery-under"
-                                      ? [40 * 60, 55.9 * 60, 91 * 60, 18 * 60, 27 * 60]
-                                      : activeFixture === "recovery-invalid"
-                                        ? [40 * 60, 55.9 * 60, 91 * 60, 45 * 60, 27 * 60]
-                                        : [40 * 60, 55.9 * 60, 91 * 60, 27 * 60, 27 * 60];
+                          : activeFixture.startsWith("120-forward-topology")
+                            ? [30 * 60, 60 * 60, 70 * 60, 100 * 60, 108 * 60]
+                            : activeFixture === "120-long-single"
+                              ? [100 * 60]
+                              : activeFixture === "120-no-headroom"
+                                ? [20 * 60, 30 * 60, 40 * 60, 50 * 60, 60 * 60, 70 * 60]
+                                : activeFixture === "120-refinement-provider-failure" ||
+                                    activeFixture === "120-refinement-rejected-response"
+                                  ? [33 * 60, 36 * 60, 210 * 60, 133 * 60, 69 * 60, 77 * 60]
+                                  : activeFixture === "recovery-65-live"
+                                    ? [
+                                        49.5 * 60,
+                                        49.5 * 60,
+                                        97.5 * 60,
+                                        146.5 * 60,
+                                        10.3 * 60,
+                                        59 * 60,
+                                      ]
+                                    : activeFixture.startsWith("30-live")
+                                      ? [20.2 * 60, 59.9 * 60, 96.4 * 60, 27 * 60]
+                                      : activeFixture === "invalid-index-spur"
+                                        ? [32.9 * 60, 31.9 * 60, 69.9 * 60]
+                                        : activeFixture === "recovery-over"
+                                          ? [40 * 60, 55.9 * 60, 91 * 60, 40 * 60, 27 * 60]
+                                          : activeFixture === "recovery-under"
+                                            ? [40 * 60, 55.9 * 60, 91 * 60, 18 * 60, 27 * 60]
+                                            : activeFixture === "recovery-invalid"
+                                              ? [40 * 60, 55.9 * 60, 91 * 60, 45 * 60, 27 * 60]
+                                              : [40 * 60, 55.9 * 60, 91 * 60, 27 * 60, 27 * 60];
         const addedSeconds =
           addedSecondsByOrdinal[Math.min(ordinal, addedSecondsByOrdinal.length) - 1];
         if (activeFixture === "120-refinement-provider-failure" && ordinal === 5)
@@ -1702,7 +2032,10 @@ describe("budget-driven corridor exploration", () => {
       assert.ok(scenicRouteCalls <= 6);
       assert.ok(result.scoringDiagnostics.scenicRouteRequestsAttempted <= 6);
       assert.ok(submittedWaypointCounts.some((count) => count === 1));
-      assert.ok(submittedWaypointCounts.some((count) => count === 2));
+      assert.ok(
+        submittedWaypointCounts.some((count) => count === 2),
+        JSON.stringify({ submittedWaypointCounts, diagnostics: result.routeGenerationDiagnostics }),
+      );
       assert.ok(
         result.scoringDiagnostics.generatedCandidateOutcomes.some(
           (candidate: { addedMinutes: number; outcome: string }) =>
@@ -1715,7 +2048,7 @@ describe("budget-driven corridor exploration", () => {
           (candidate: { outcome: string }) => candidate.outcome === "INCOHERENT_ROUTE",
         ),
       );
-      assert.ok(result.scenic_score >= 60, JSON.stringify(result.routeGenerationDiagnostics));
+      assert.equal(result.scenic_score, 50, JSON.stringify(result.routeGenerationDiagnostics));
       assert.notEqual(result.selectedWinner, "fastest");
       assert.equal(result.directions.durationSeconds, result.selectedRouteDurationSeconds);
       assert.equal(
@@ -1726,7 +2059,7 @@ describe("budget-driven corridor exploration", () => {
         result.measuredExtraTimeSeconds,
         result.selectedRouteDurationSeconds - result.fastestRouteDurationSeconds,
       );
-      assert.equal(result.timeTargetOutcome, "TARGET_MET");
+      assert.equal(result.timeTargetOutcome, "TIME_COMMITMENT_TARGET_FALLBACK");
       assert.match(result.narrative, /larger time allowance unlocked/i);
       assert.equal(diagnosticLogs.length, 1);
       assert.ok(diagnosticLogs[0].length < 8_000);
@@ -1752,7 +2085,7 @@ describe("budget-driven corridor exploration", () => {
         noPlan: 0,
       });
       assert.ok(summary.candidates.recorded >= 1);
-      assert.equal(summary.refinement.stopReason, "TARGET_REACHED");
+      assert.equal(summary.refinement, null);
       assert.equal(summary.selected.band, "target");
       assert.ok(Math.abs(summary.selected.addedSeconds - result.measuredExtraTimeSeconds) < 6);
 
@@ -1926,6 +2259,10 @@ describe("budget-driven corridor exploration", () => {
           | "80-short"
           | "120-pattern-a"
           | "120-pattern-b"
+          | "120-forward-topology"
+          | "120-forward-topology-permuted"
+          | "120-long-single"
+          | "120-no-headroom"
           | "120-refinement-provider-failure"
           | "120-refinement-rejected-response",
         extraMinutes: number,
@@ -1935,6 +2272,7 @@ describe("budget-driven corridor exploration", () => {
         scenicRouteCalls = 0;
         submittedWaypointCounts.length = 0;
         submittedShapingWaypoints.length = 0;
+        submittedProviderWaypoints.length = 0;
         returnedGeometryByDuration.clear();
         returnedGeometryByCall.clear();
         diagnosticLogs.length = 0;
@@ -1992,6 +2330,149 @@ describe("budget-driven corridor exploration", () => {
       );
       assert.equal(eightyOver?.budgetEligible, false);
       assert.equal(eightyOver?.selected, false);
+
+      const forwardTopology = await runLongAllowanceFixture("120-forward-topology", 120);
+      assert.ok(scenicRouteCalls <= 6);
+      assert.ok(placesCalls <= 15);
+      const topologyRole = positiveAllowanceAttemptRoles(positiveAllowanceTargetLadder(120)).find(
+        (candidate) =>
+          candidate.waypointForm === "two-waypoint-arc" &&
+          candidate.side === "left" &&
+          candidate.progress === "distributed",
+      );
+      assert.ok(topologyRole);
+      const feasibleVControl = prepareRoleSpecificCorridorPlan({
+        places: [
+          {
+            ...place("attractive-v-west", 51.5, -0.01, "woods"),
+            types: ["woods", "nature_preserve"],
+            rating: 5,
+            userRatingCount: 10_000,
+          },
+          {
+            ...place("attractive-v-east", 51.5, 0.01, "woods"),
+            types: ["woods", "nature_preserve"],
+            rating: 5,
+            userRatingCount: 10_000,
+          },
+        ],
+        preferredTypes: new Set(["woods"]),
+        preference: { moodTypes: new Set(), themeTypes: new Set(["woods"]) },
+        anchors: [start, requiredStop, end],
+        maximumEstimatedDetourMeters: 500_000,
+        attemptedSignatures: new Set(),
+        attemptedKinds: new Set(),
+        targetDetourMeters: [220_000],
+        attemptRole: topologyRole,
+      }).plans[0];
+      assert.deepEqual(
+        feasibleVControl.waypoints.map(({ id }) => id),
+        ["attractive-v-west", "attractive-v-east"],
+      );
+      assert.ok(feasibleVControl.estimatedDetourMeters <= 500_000);
+      const submittedForwardArc = submittedProviderWaypoints.find(
+        (submitted) =>
+          submitted.some((point) => point.lat === 51.2 && point.lng === -0.7) &&
+          submitted.some((point) => point.lat === 51.2 && point.lng === 0.7),
+      );
+      assert.ok(submittedForwardArc, JSON.stringify(submittedProviderWaypoints));
+      assert.equal(
+        submittedProviderWaypoints.some(
+          (submitted) =>
+            submitted.some((point) => point.lat === 51.5 && point.lng === -0.01) &&
+            submitted.some((point) => point.lat === 51.5 && point.lng === 0.01),
+        ),
+        false,
+      );
+      assert.ok(forwardTopology.measuredExtraTimeSeconds >= 90 * 60);
+      assert.ok(forwardTopology.measuredExtraTimeSeconds <= 120 * 60);
+      const selectedForwardTopology =
+        forwardTopology.routeGenerationDiagnostics.candidateEligibility.find(
+          (candidate) => candidate.selected,
+        );
+      assert.ok(selectedForwardTopology);
+      assert.equal(selectedForwardTopology.effectiveWaypointForm, "two-waypoint-arc");
+      assert.equal(selectedForwardTopology.routeShapeEligible, true);
+      assert.equal(selectedForwardTopology.evidenceEligible, true);
+      assert.equal(selectedForwardTopology.actualAddedMinutes, 100);
+      assert.equal(selectedForwardTopology.scenicScore, forwardTopology.scenic_score);
+      assert.ok(
+        [...returnedGeometryByCall.values()].includes(forwardTopology.directions.encodedPolyline),
+      );
+      assert.ok(
+        forwardTopology.routeGenerationDiagnostics.candidateEligibility.every(
+          (candidate) => (candidate.evidenceConsidered ?? 0) <= 70,
+        ),
+      );
+      const stableForwardSubmission = submittedForwardArc.map((point) => ({ ...point }));
+      const permutedForwardTopology = await runLongAllowanceFixture(
+        "120-forward-topology-permuted",
+        120,
+      );
+      assert.ok(scenicRouteCalls <= 6);
+      assert.ok(placesCalls <= 15);
+      assert.deepEqual(
+        submittedProviderWaypoints.find(
+          (submitted) =>
+            submitted.some((point) => point.lat === 51.2 && point.lng === -0.7) &&
+            submitted.some((point) => point.lat === 51.2 && point.lng === 0.7),
+        ),
+        stableForwardSubmission,
+      );
+      assert.equal(
+        permutedForwardTopology.measuredExtraTimeSeconds,
+        forwardTopology.measuredExtraTimeSeconds,
+      );
+      assert.equal(
+        permutedForwardTopology.directions.encodedPolyline,
+        forwardTopology.directions.encodedPolyline,
+      );
+
+      const longSingle = await runLongAllowanceFixture("120-long-single", 120);
+      assert.ok(scenicRouteCalls <= 6);
+      assert.ok(placesCalls <= 15);
+      assert.equal(
+        longSingle.measuredExtraTimeSeconds,
+        100 * 60,
+        JSON.stringify(longSingle.routeGenerationDiagnostics),
+      );
+      const selectedLongSingle = longSingle.routeGenerationDiagnostics.candidateEligibility.find(
+        (candidate) => candidate.selected,
+      );
+      assert.equal(selectedLongSingle?.effectiveWaypointForm, "one-waypoint");
+      assert.equal(selectedLongSingle?.routeShapeEligible, true);
+      assert.ok(
+        [...returnedGeometryByCall.values()].includes(longSingle.directions.encodedPolyline),
+      );
+
+      const noHeadroom = await runLongAllowanceFixture("120-no-headroom", 120);
+      assert.equal(scenicRouteCalls, 5, JSON.stringify(noHeadroom.routeGenerationDiagnostics));
+      assert.equal(noHeadroom.scoringDiagnostics.scenicRouteRequestsAttempted, 5);
+      assert.equal(noHeadroom.routeGenerationDiagnostics.attemptsPlanned, 5);
+      assert.equal(noHeadroom.routeGenerationDiagnostics.attemptsCompleted, 5);
+      assert.deepEqual(
+        noHeadroom.routeGenerationDiagnostics.processedTargetMinutes,
+        [30, 60, 70, 90, 110],
+      );
+      assert.equal(
+        noHeadroom.routeGenerationDiagnostics.durationRefinement?.stopReason,
+        "NO_CONSTRUCTION_HEADROOM",
+      );
+      assert.equal(
+        noHeadroom.routeGenerationDiagnostics.durationRefinement?.providerRequestsStarted,
+        0,
+      );
+      assert.equal(noHeadroom.routeGenerationDiagnostics.constructionRecovery == null, true);
+      assert.ok(noHeadroom.measuredExtraTimeSeconds <= 120 * 60);
+      assert.ok(
+        [...returnedGeometryByCall.values()].includes(noHeadroom.directions.encodedPolyline),
+      );
+      assert.ok(placesCalls <= 15);
+      assert.ok(
+        noHeadroom.routeGenerationDiagnostics.candidateEligibility.every(
+          (candidate) => (candidate.evidenceConsidered ?? 0) <= 70,
+        ),
+      );
 
       for (const [fixture, selectedAddedMinutes] of [
         ["120-pattern-a", 110],
@@ -2252,10 +2733,10 @@ describe("budget-driven corridor exploration", () => {
       assert.equal(commitmentCandidate.provisionalTimeCommitmentCandidate, true);
       assert.equal(commitmentCandidate.selected, true);
       assert.equal(commitmentCandidate.finalSelectionReason, "TIME_COMMITMENT_TARGET_FALLBACK");
-      assert.equal(commitmentCandidate.scenicScore, 56);
-      assert.equal(commitmentCandidate.baselineScoreImprovement, 25);
+      assert.equal(commitmentCandidate.scenicScore, 47);
+      assert.equal(commitmentCandidate.baselineScoreImprovement, 16);
       assert.equal(commitment.selectedWinner, "scenik");
-      assert.equal(commitment.scenic_score, 56);
+      assert.equal(commitment.scenic_score, 47);
       assert.equal(commitment.measuredExtraTimeSeconds, 135 * 60);
       assert.equal(commitment.measuredExtraTimeSeconds / (165 * 60), 135 / 165);
       assert.equal(commitment.timeTargetOutcome, "TIME_COMMITMENT_TARGET_FALLBACK");

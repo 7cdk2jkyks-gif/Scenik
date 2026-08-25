@@ -6,6 +6,7 @@ import {
   type ScenicPlace,
   type ScenicWaypointPlan,
 } from "./scenic-waypoint";
+import { classifyPlacePreferenceSupport } from "./journey-preferences";
 import { MIN_ACCEPTABLE_TARGET_SCORE, MIN_TARGET_UTILISATION } from "./route-selection";
 
 export type ScenicCorridorKind =
@@ -696,6 +697,170 @@ function waypointCorridorSide(
   return difference < 0 ? "left" : "right";
 }
 
+type ForwardCorridorPairTopology = {
+  orderedWaypoints: [ScenicWaypointPlan, ScenicWaypointPlan];
+  topologyTier: 0 | 1 | 2;
+  longitudinalSeparationMeters: number;
+  connectorForwardRatio: number;
+};
+
+const MIN_PAIR_FORWARD_SEPARATION_METERS = 1_000;
+const MIN_STRONG_CONNECTOR_FORWARD_RATIO = 0.35;
+const MIN_ACCEPTABLE_CONNECTOR_FORWARD_RATIO = 0.2;
+const MAX_PAIR_REVIEW_COUNT = 100_000_000;
+
+function wrappedLongitudeDelta(from: number, to: number): number {
+  return ((((to - from + 540) % 360) + 360) % 360) - 180;
+}
+
+/** Request-local projection only: provider geometry remains authoritative for road connectivity. */
+export function waypointForwardProjection(
+  waypoint: ScenicWaypointPlan,
+  anchors: LatLng[],
+): { progressMeters: number; lateralOffsetMeters: number } | null {
+  const start = anchors[waypoint.insertionIndex];
+  const end = anchors[waypoint.insertionIndex + 1];
+  if (!start || !end || !isValidLatLng(waypoint)) return null;
+  const referenceLatitudeRadians = (((start.lat + end.lat) / 2) * Math.PI) / 180;
+  const longitudeScale = 111_320 * Math.cos(referenceLatitudeRadians);
+  if (!Number.isFinite(longitudeScale) || Math.abs(longitudeScale) < 1) return null;
+  const segmentEast = wrappedLongitudeDelta(start.lng, end.lng) * longitudeScale;
+  const segmentNorth = (end.lat - start.lat) * 111_320;
+  const pointEast = wrappedLongitudeDelta(start.lng, waypoint.lng) * longitudeScale;
+  const pointNorth = (waypoint.lat - start.lat) * 111_320;
+  const squaredLength = segmentEast ** 2 + segmentNorth ** 2;
+  if (!Number.isFinite(squaredLength) || squaredLength < 10_000) return null;
+  const segmentProgressLength = haversineDistanceMeters(start, end);
+  if (
+    !Number.isFinite(segmentProgressLength) ||
+    segmentProgressLength < 100 ||
+    segmentProgressLength >= Math.PI * 6_371_000 - 1
+  )
+    return null;
+  const fraction = (pointEast * segmentEast + pointNorth * segmentNorth) / squaredLength;
+  if (!Number.isFinite(fraction)) return null;
+  const boundedFraction = Math.max(0, Math.min(1, fraction));
+  const projectionPlaneSegmentLength = Math.sqrt(squaredLength);
+  const cumulativeBefore = anchors
+    .slice(0, waypoint.insertionIndex)
+    .reduce((sum, anchor, index) => sum + haversineDistanceMeters(anchor, anchors[index + 1]), 0);
+  const cross = segmentEast * pointNorth - segmentNorth * pointEast;
+  const lateralOffsetMeters = cross / projectionPlaneSegmentLength;
+  // Progress uses the same haversine metric for completed and active segments. This makes the
+  // shared end(i)/start(i + 1) boundary identical apart from floating-point round-off.
+  const progressMeters = cumulativeBefore + boundedFraction * segmentProgressLength;
+  return Number.isFinite(progressMeters) && Number.isFinite(lateralOffsetMeters)
+    ? { progressMeters, lateralOffsetMeters }
+    : null;
+}
+
+function forwardCorridorPairTopology(
+  pair: [ScenicWaypointPlan, ScenicWaypointPlan],
+  anchors: LatLng[],
+): ForwardCorridorPairTopology | null {
+  const projected = pair.map((waypoint) => ({
+    waypoint,
+    projection: waypointForwardProjection(waypoint, anchors),
+  }));
+  if (projected.some(({ projection }) => projection == null)) {
+    const orderedWaypoints = [...pair].sort(
+      (a, b) => a.insertionIndex - b.insertionIndex || a.id.localeCompare(b.id),
+    ) as [ScenicWaypointPlan, ScenicWaypointPlan];
+    if (orderedWaypoints[0].insertionIndex === orderedWaypoints[1].insertionIndex) return null;
+    return {
+      orderedWaypoints,
+      topologyTier: 2,
+      longitudinalSeparationMeters: 0,
+      connectorForwardRatio: 0,
+    };
+  }
+  projected.sort(
+    (a, b) =>
+      a.projection!.progressMeters - b.projection!.progressMeters ||
+      a.waypoint.id.localeCompare(b.waypoint.id),
+  );
+  const [first, second] = projected as [
+    {
+      waypoint: ScenicWaypointPlan;
+      projection: NonNullable<(typeof projected)[number]["projection"]>;
+    },
+    {
+      waypoint: ScenicWaypointPlan;
+      projection: NonNullable<(typeof projected)[number]["projection"]>;
+    },
+  ];
+  const longitudinalSeparationMeters =
+    second.projection.progressMeters - first.projection.progressMeters;
+  // Distinct insertion segments establish ordering. Near-equal boundary projections are ranked
+  // down rather than rejected because straight-line geometry cannot prove road disconnection.
+  const connectorDistanceMeters = haversineDistanceMeters(first.waypoint, second.waypoint);
+  if (!Number.isFinite(connectorDistanceMeters) || connectorDistanceMeters < 1_000) return null;
+  const connectorForwardRatio = Math.max(
+    0,
+    Math.min(1, longitudinalSeparationMeters / connectorDistanceMeters),
+  );
+  const minimumLateralOffset = Math.min(
+    Math.abs(first.projection.lateralOffsetMeters),
+    Math.abs(second.projection.lateralOffsetMeters),
+  );
+  const meaningfulLongitudinalProgress =
+    longitudinalSeparationMeters >= MIN_PAIR_FORWARD_SEPARATION_METERS &&
+    longitudinalSeparationMeters >= minimumLateralOffset * 0.15;
+  const topologyTier: 0 | 1 | 2 =
+    meaningfulLongitudinalProgress && connectorForwardRatio >= MIN_STRONG_CONNECTOR_FORWARD_RATIO
+      ? 0
+      : connectorForwardRatio >= MIN_ACCEPTABLE_CONNECTOR_FORWARD_RATIO
+        ? 1
+        : 2;
+  return {
+    orderedWaypoints: [first.waypoint, second.waypoint],
+    topologyTier,
+    longitudinalSeparationMeters,
+    connectorForwardRatio,
+  };
+}
+
+function pairPreferenceTier(
+  pair: readonly ScenicWaypointPlan[],
+  preference?: { moodTypes: ReadonlySet<string>; themeTypes: ReadonlySet<string> },
+): number {
+  return preference
+    ? pair.reduce(
+        (sum, waypoint) => sum + classifyPlacePreferenceSupport(waypoint, preference).tier,
+        0,
+      )
+    : 0;
+}
+
+function pairRatingQuality(pair: readonly ScenicWaypointPlan[]): number {
+  return pair.reduce(
+    (sum, waypoint) =>
+      sum +
+      (typeof waypoint.rating === "number" &&
+      Number.isFinite(waypoint.rating) &&
+      waypoint.rating >= 0 &&
+      waypoint.rating <= 5
+        ? waypoint.rating
+        : -1),
+    0,
+  );
+}
+
+function pairReviewQuality(pair: readonly ScenicWaypointPlan[]): number {
+  return pair.reduce((sum, waypoint) => {
+    const count = waypoint.userRatingCount;
+    return (
+      sum +
+      (typeof count === "number" &&
+      Number.isFinite(count) &&
+      count >= 0 &&
+      count <= MAX_PAIR_REVIEW_COUNT
+        ? Math.floor(count)
+        : -1)
+    );
+  }, 0);
+}
+
 export function buildCorridorPlans(input: {
   places: ScenicPlace[];
   anchors: LatLng[];
@@ -729,28 +894,37 @@ export function buildCorridorPlans(input: {
   }
 
   const proposals: ScenicCorridorPlan[] = [];
+  const pairTopologyBySignature = new Map<string, ForwardCorridorPairTopology>();
+  const addPairProposal = (
+    kind: ScenicCorridorKind,
+    pair: [ScenicWaypointPlan, ScenicWaypointPlan],
+  ) => {
+    const topology = forwardCorridorPairTopology(pair, input.anchors);
+    if (!topology) return;
+    const estimatedDetourMeters = topology.orderedWaypoints.reduce(
+      (sum, waypoint) => sum + waypoint.estimatedDetourMeters,
+      0,
+    );
+    if (estimatedDetourMeters > input.maximumEstimatedDetourMeters) return;
+    const proposal = {
+      kind,
+      reason: CORRIDOR_REASON[kind],
+      waypoints: topology.orderedWaypoints,
+      estimatedDetourMeters,
+      signature: "",
+    };
+    proposal.signature = effectiveRoutePlanSignature(proposal, input.anchors);
+    if (proposals.some((plan) => plan.signature === proposal.signature)) return;
+    pairTopologyBySignature.set(proposal.signature, topology);
+    proposals.push(proposal);
+  };
   for (const kind of CORRIDOR_ORDER) {
     const waypoints = groups.get(kind) ?? [];
     if (waypoints.length === 0) continue;
-    const pair = waypoints.slice(0, 2);
-    if (
-      pair.length === 2 &&
-      pair[0].estimatedDetourMeters + pair[1].estimatedDetourMeters <=
-        input.maximumEstimatedDetourMeters
-    ) {
-      const proposal = {
-        kind,
-        reason: CORRIDOR_REASON[kind],
-        waypoints: pair,
-        estimatedDetourMeters: pair.reduce(
-          (sum, waypoint) => sum + waypoint.estimatedDetourMeters,
-          0,
-        ),
-        signature: "",
-      };
-      proposal.signature = effectiveRoutePlanSignature(proposal, input.anchors);
-      proposals.push(proposal);
-    } else {
+    const pair = waypoints.slice(0, 2) as ScenicWaypointPlan[];
+    const proposalCountBeforePair = proposals.length;
+    if (pair.length === 2) addPairProposal(kind, pair as [ScenicWaypointPlan, ScenicWaypointPlan]);
+    if (pair.length !== 2 || proposals.length === proposalCountBeforePair) {
       const waypoint = waypoints[0];
       const proposal = {
         kind,
@@ -783,27 +957,16 @@ export function buildCorridorPlans(input: {
     if (input.targetDetourMeters?.length) {
       for (let first = 0; first < waypoints.length; first += 1) {
         for (let second = first + 1; second < waypoints.length; second += 1) {
-          const pair = [waypoints[first], waypoints[second]];
-          const estimatedDetourMeters = pair.reduce(
-            (sum, waypoint) => sum + waypoint.estimatedDetourMeters,
-            0,
-          );
+          const pair = [waypoints[first], waypoints[second]] as [
+            ScenicWaypointPlan,
+            ScenicWaypointPlan,
+          ];
           if (
             pair[0].insertionIndex === pair[1].insertionIndex ||
-            haversineDistanceMeters(pair[0], pair[1]) < 1_000 ||
-            estimatedDetourMeters > input.maximumEstimatedDetourMeters
+            haversineDistanceMeters(pair[0], pair[1]) < 1_000
           )
             continue;
-          const proposal = {
-            kind,
-            reason: CORRIDOR_REASON[kind],
-            waypoints: pair,
-            estimatedDetourMeters,
-            signature: "",
-          };
-          proposal.signature = effectiveRoutePlanSignature(proposal, input.anchors);
-          if (proposals.some((plan) => plan.signature === proposal.signature)) continue;
-          proposals.push(proposal);
+          addPairProposal(kind, pair);
         }
       }
     }
@@ -862,7 +1025,28 @@ export function buildCorridorPlans(input: {
   const rolePlans = orientationPlans.length > 0 ? orientationPlans : roleFallbackPlans;
   const availablePlans = rolePlans
     .filter((plan) => !attempted.has(plan.signature))
-    .sort((a, b) => Number(attemptedKinds.has(a.kind)) - Number(attemptedKinds.has(b.kind)));
+    .sort((a, b) => {
+      if (input.attemptRole?.waypointForm !== "two-waypoint-arc")
+        return Number(attemptedKinds.has(a.kind)) - Number(attemptedKinds.has(b.kind));
+      const topologyA = pairTopologyBySignature.get(a.signature);
+      const topologyB = pairTopologyBySignature.get(b.signature);
+      if (!topologyA && !topologyB) return a.signature.localeCompare(b.signature);
+      const target = input.targetDetourMeters?.[0] ?? 0;
+      // Exact deterministic pair order after feasibility/role filtering:
+      // topology, longitudinal progress, pair preference, rating, bounded reviews,
+      // requested-detour suitability, prior-kind novelty, stable request-local signature.
+      return (
+        (topologyA?.topologyTier ?? 3) - (topologyB?.topologyTier ?? 3) ||
+        (topologyB?.longitudinalSeparationMeters ?? 0) -
+          (topologyA?.longitudinalSeparationMeters ?? 0) ||
+        pairPreferenceTier(a.waypoints, input.preference) -
+          pairPreferenceTier(b.waypoints, input.preference) ||
+        pairRatingQuality(b.waypoints) - pairRatingQuality(a.waypoints) ||
+        pairReviewQuality(b.waypoints) - pairReviewQuality(a.waypoints) ||
+        Math.abs(a.estimatedDetourMeters - target) - Math.abs(b.estimatedDetourMeters - target) ||
+        a.signature.localeCompare(b.signature)
+      );
+    });
   const rejectedEffectiveCollision =
     rolePlans.length > 0 &&
     availablePlans.length === 0 &&
@@ -874,7 +1058,14 @@ export function buildCorridorPlans(input: {
     rejectedEffectiveCollision,
     plans:
       input.targetDetourMeters?.length && input.maximumPlans > 0
-        ? selectPlansForDetourTargets(availablePlans, input.targetDetourMeters, input.maximumPlans)
+        ? input.attemptRole?.waypointForm === "two-waypoint-arc" &&
+          availablePlans.some((plan) => pairTopologyBySignature.has(plan.signature))
+          ? availablePlans.slice(0, input.maximumPlans)
+          : selectPlansForDetourTargets(
+              availablePlans,
+              input.targetDetourMeters,
+              input.maximumPlans,
+            )
         : availablePlans.slice(0, input.maximumPlans),
   };
 }

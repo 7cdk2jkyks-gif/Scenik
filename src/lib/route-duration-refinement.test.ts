@@ -3155,6 +3155,23 @@ describe("bounded duration refinement", () => {
     }
   });
 
+  it("reports construction headroom truthfully while the sixth provider slot remains unused", async () => {
+    let providerRequests = 0;
+    const result = await runBoundedDurationRefinement({
+      requestedExtraMinutes: 120,
+      baselineDurationMinutes: 250,
+      attemptsAlreadyUsed: 5,
+      observations: [observation("safe-lower", 69, 69_000)],
+      maximumConstructionValue: 71_500,
+      construct: async () => ({ status: "NO_SAFE_CONSTRUCTION" as const }),
+    });
+    providerRequests += result.stateCounts.providerRequestsStarted;
+    assert.equal(result.stopReason, "NO_CONSTRUCTION_HEADROOM");
+    assert.equal(result.attempted, false);
+    assert.equal(providerRequests, 0);
+    assert.equal(MAX_SCENIC_ROUTE_ATTEMPTS - 5, 1);
+  });
+
   it("never makes a seventh request and permits bounded disproportionate short-route refinement", async () => {
     let calls = 0;
     const exhausted = await runBoundedDurationRefinement({
