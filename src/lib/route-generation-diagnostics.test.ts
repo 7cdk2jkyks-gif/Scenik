@@ -18,6 +18,30 @@ function deferred<T>() {
 }
 
 describe("sequential long-budget attempts", () => {
+  it("redirects remaining long-attempt capacity when the caller has executable calibration", async () => {
+    const started: number[] = [];
+    let deferred: readonly number[] = [];
+    const executions = await runSequentialLongAttempts({
+      intendedTargets: [90, 110],
+      maximumExtraMinutes: 120,
+      adaptiveTarget: ({ nextTargetMinutes }) => nextTargetMinutes,
+      execute: async ({ intendedTargetMinutes }) => {
+        started.push(intendedTargetMinutes);
+        return { status: "COMPLETED", actualAddedMinutes: 130 };
+      },
+      shouldStopAfterExecution: (completed) => completed.length === 1,
+      onDeferredTargets: (targets) => {
+        deferred = targets;
+      },
+    });
+    assert.deepEqual(started, [90]);
+    assert.deepEqual(
+      executions.map(({ intendedTargetMinutes }) => intendedTargetMinutes),
+      [90],
+    );
+    assert.deepEqual(deferred, [110]);
+  });
+
   it("awaits both attempts before allowing final selection", async () => {
     const first = deferred<{ status: "COMPLETED"; actualAddedMinutes: number }>();
     const second = deferred<{ status: "COMPLETED"; actualAddedMinutes: number }>();

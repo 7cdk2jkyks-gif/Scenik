@@ -30,6 +30,8 @@ export async function runSequentialLongAttempts(input: {
     intendedTargetMinutes: number;
     adaptiveTargetMinutes: number;
   }) => Promise<LongAttemptResult>;
+  shouldStopAfterExecution?: (executions: readonly LongAttemptExecution[]) => boolean;
+  onDeferredTargets?: (targets: readonly number[]) => void;
 }): Promise<LongAttemptExecution[]> {
   const executions: LongAttemptExecution[] = [];
   let priorTargetResult: { intended: number; actual: number } | null = null;
@@ -50,6 +52,10 @@ export async function runSequentialLongAttempts(input: {
         intended: intendedTargetMinutes,
         actual: result.actualAddedMinutes,
       };
+    }
+    if (input.shouldStopAfterExecution?.(executions)) {
+      input.onDeferredTargets?.(input.intendedTargets.slice(executions.length));
+      break;
     }
   }
 

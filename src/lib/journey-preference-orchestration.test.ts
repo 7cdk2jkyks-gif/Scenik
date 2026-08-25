@@ -259,7 +259,7 @@ describe("preference-led Production route orchestration", () => {
       scenario = "duplicates";
       result = await run("", "Forest");
       assert.equal(placesCalls, 5);
-      assert.equal(routeCalls, 3);
+      assert.equal(routeCalls, 4);
       assert.ok(includedTypeCalls.some((types) => types.includes("tourist_attraction")));
       assertBounds(result);
 

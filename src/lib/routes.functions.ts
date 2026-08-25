@@ -58,6 +58,7 @@ export const planScenicRoute = createServerFn({ method: "POST" })
     const evidenceSetSizes = new Set<number>();
     let explorationExhausted = false;
     let longAttemptExecutions: import("./route-generation-diagnostics").LongAttemptExecution[] = [];
+    let resumeDeferredLongAttempts: (() => Promise<void>) | null = null;
     let durationRefinementResult:
       | import("./route-duration-refinement").DurationRefinementResult
       | null = null;
@@ -446,7 +447,9 @@ export const planScenicRoute = createServerFn({ method: "POST" })
               effectiveConstructionMetadata,
               evaluateRefinedProviderCandidate,
               isSafeRefinementCorridorPlan,
+              isCalibrationSafeObservation,
               orchestrateDurationRefinement,
+              registerRequestLocalPlanFamily,
               recordRefinedProviderCandidate,
               scoreAndSelectRouteCandidateCollection,
             } = await import("./route-duration-refinement");
@@ -509,6 +512,11 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                 string,
                 import("./route-duration-refinement").RequestLocalPlanFamily
               >();
+              const constructionFamiliesByStructure = new Map<
+                string,
+                import("./route-duration-refinement").RequestLocalPlanFamily
+              >();
+              const constructionValueByCandidateId = new Map<string, number>();
               const evidenceByTarget = new Map<number, (typeof evidencePlaces)[number][]>();
               const stages = explorationStages(data.extra_minutes);
               const ordinaryPlanningCounter = createOrdinaryPlanningCounter(
@@ -718,7 +726,7 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                     submittedPlan,
                     planningAnchors,
                   );
-                  const family = existingFamily
+                  const createdFamily = existingFamily
                     ? {
                         ...existingFamily,
                         currentDisplacementMeters: plan.estimatedDetourMeters,
@@ -734,6 +742,18 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                         ),
                         plan: submittedPlan,
                       });
+                  const family =
+                    createdFamily && !existingFamily
+                      ? registerRequestLocalPlanFamily(
+                          constructionFamiliesByStructure,
+                          createdFamily,
+                        )
+                      : createdFamily;
+                  if (createdFamily)
+                    constructionValueByCandidateId.set(
+                      candidateId,
+                      createdFamily.currentDisplacementMeters,
+                    );
                   attemptedSignatures.add(submittedPlan.signature);
                   attemptedKinds.add(submittedPlan.kind);
                   const requestWaypoints = corridorWaypointsWithRequiredStops(
@@ -952,7 +972,7 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                       relatedPlanKey: candidateFamily?.familyId ?? `submitted-${candidateId}`,
                       actualAddedSeconds,
                       constructionValue:
-                        candidateFamily?.currentDisplacementMeters ??
+                        constructionValueByCandidateId.get(candidateId) ??
                         corridorPlan.estimatedDetourMeters,
                       withinBudget,
                       routeShapeEligible: routeShape.routeShapeEligible,
@@ -1117,72 +1137,149 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                 };
 
                 if (stageTargets.length > 1) {
+                  let deferredTargets: number[] = [];
+                  const executeLongAttempt = async ({
+                    intendedTargetMinutes,
+                    adaptiveTargetMinutes,
+                  }: {
+                    intendedTargetMinutes: number;
+                    adaptiveTargetMinutes: number;
+                  }) => {
+                    const attemptRole = stage.attemptRoles.find(
+                      (role) => role.targetExtraMinutes === intendedTargetMinutes,
+                    );
+                    if (!attemptRole) {
+                      recordOrdinaryPlanningOutcome(
+                        "NO_PLAN",
+                        intendedTargetMinutes,
+                        `stage-${stageIndex}-target-${intendedTargetMinutes}`,
+                      );
+                      return { status: "NO_PLAN" as const, actualAddedMinutes: null };
+                    }
+                    const planning = productionCoordinator.prepareRoutePlan({
+                      places: evidenceByTarget.get(intendedTargetMinutes) ?? evidencePlaces,
+                      preferredTypes,
+                      preference: preferenceRanking,
+                      anchors: planningAnchors,
+                      maximumEstimatedDetourMeters:
+                        averageMetersPerSecond * stage.planningBudgetMinutes * 60 * 0.95,
+                      attemptedSignatures,
+                      attemptedKinds,
+                      targetDetourMeters: [averageMetersPerSecond * adaptiveTargetMinutes * 60],
+                      attemptRole,
+                    });
+                    updatePlanningDiagnostics(planning);
+                    const planningOutcome = effectivePlanningOutcome(planning);
+                    recordOrdinaryPlanningOutcome(
+                      planningOutcome.outcome,
+                      intendedTargetMinutes,
+                      `stage-${stageIndex}-target-${intendedTargetMinutes}`,
+                    );
+                    const plan = planningOutcome.plan;
+                    if (!plan) {
+                      return {
+                        status:
+                          planningOutcome.outcome === "EFFECTIVE_COLLISION"
+                            ? ("EFFECTIVE_COLLISION" as const)
+                            : ("NO_PLAN" as const),
+                        actualAddedMinutes: null,
+                      };
+                    }
+                    const requested = requestCandidate(plan, "long-target");
+                    if (requested.family)
+                      constructionFamilies.set(requested.candidateId, requested.family);
+                    const [result] = await Promise.allSettled([requested.request]);
+                    const actualAddedMinutes = recordCandidateResult(
+                      plan,
+                      result,
+                      intendedTargetMinutes,
+                      adaptiveTargetMinutes,
+                      requested.candidateId,
+                      undefined,
+                      undefined,
+                      requested.expectedAnchors,
+                      attemptRole,
+                    );
+                    return {
+                      status:
+                        result.status === "fulfilled"
+                          ? ("COMPLETED" as const)
+                          : ("FAILED" as const),
+                      actualAddedMinutes,
+                    };
+                  };
                   longAttemptExecutions = await runSequentialLongAttempts({
                     intendedTargets: stageTargets.slice(0, remainingRouteCalls),
                     maximumExtraMinutes: data.extra_minutes,
                     adaptiveTarget: adaptiveDurationTargetMinutes,
-                    execute: async ({ intendedTargetMinutes, adaptiveTargetMinutes }) => {
-                      const attemptRole = stage.attemptRoles.find(
-                        (role) => role.targetExtraMinutes === intendedTargetMinutes,
+                    execute: executeLongAttempt,
+                    shouldStopAfterExecution: () => {
+                      if (
+                        data.extra_minutes <= 30 ||
+                        MAX_SCENIC_ROUTE_ATTEMPTS - scenicRouteRequestsAttempted < 2
+                      )
+                        return false;
+                      const desiredSeconds = data.extra_minutes * 60 * 0.9;
+                      const executable = constructionObservations.filter(
+                        ({ family, observation }) =>
+                          family != null && isCalibrationSafeObservation(observation),
                       );
-                      if (!attemptRole) {
-                        recordOrdinaryPlanningOutcome(
-                          "NO_PLAN",
-                          intendedTargetMinutes,
-                          `stage-${stageIndex}-target-${intendedTargetMinutes}`,
-                        );
-                        return { status: "NO_PLAN", actualAddedMinutes: null };
-                      }
-                      const planning = productionCoordinator.prepareRoutePlan({
-                        places: evidenceByTarget.get(intendedTargetMinutes) ?? evidencePlaces,
-                        preferredTypes,
-                        preference: preferenceRanking,
-                        anchors: planningAnchors,
-                        maximumEstimatedDetourMeters:
-                          averageMetersPerSecond * stage.planningBudgetMinutes * 60 * 0.95,
-                        attemptedSignatures,
-                        attemptedKinds,
-                        targetDetourMeters: [averageMetersPerSecond * adaptiveTargetMinutes * 60],
-                        attemptRole,
-                      });
-                      updatePlanningDiagnostics(planning);
-                      const planningOutcome = effectivePlanningOutcome(planning);
-                      recordOrdinaryPlanningOutcome(
-                        planningOutcome.outcome,
-                        intendedTargetMinutes,
-                        `stage-${stageIndex}-target-${intendedTargetMinutes}`,
+                      const hasSafeUpper = executable.some(
+                        ({ observation }) => observation.actualAddedSeconds >= desiredSeconds,
                       );
-                      const plan = planningOutcome.plan;
-                      if (!plan) {
-                        return {
-                          status:
-                            planningOutcome.outcome === "EFFECTIVE_COLLISION"
-                              ? "EFFECTIVE_COLLISION"
-                              : "NO_PLAN",
-                          actualAddedMinutes: null,
-                        };
-                      }
-                      const requested = requestCandidate(plan, "long-target");
-                      if (requested.family)
-                        constructionFamilies.set(requested.candidateId, requested.family);
-                      const [result] = await Promise.allSettled([requested.request]);
-                      const actualAddedMinutes = recordCandidateResult(
-                        plan,
-                        result,
-                        intendedTargetMinutes,
-                        adaptiveTargetMinutes,
-                        requested.candidateId,
-                        undefined,
-                        undefined,
-                        requested.expectedAnchors,
-                        attemptRole,
+                      const hasRelatedBracket = executable.some(({ family, observation }) =>
+                        executable.some(
+                          ({ family: otherFamily, observation: other }) =>
+                            family?.familyId === otherFamily?.familyId &&
+                            observation.actualAddedSeconds < desiredSeconds &&
+                            other.actualAddedSeconds >= desiredSeconds &&
+                            other.constructionValue > observation.constructionValue,
+                        ),
                       );
-                      return {
-                        status: result.status === "fulfilled" ? "COMPLETED" : "FAILED",
-                        actualAddedMinutes,
-                      };
+                      if (!hasSafeUpper && !hasRelatedBracket) return false;
+                      const provisional = scoreAndSelectRouteCandidateCollection({
+                        candidates: rawCandidates,
+                        evidencePlaces,
+                        start,
+                        end,
+                        mood: moodIn,
+                        theme: themeIn,
+                        requestedExtraMinutes: data.extra_minutes,
+                        requiredStopCount: waypoints.length,
+                      }).selection;
+                      return !provisional.timeCommitmentTargetSatisfied;
+                    },
+                    onDeferredTargets: (targets) => {
+                      deferredTargets = [...targets];
                     },
                   });
+                  resumeDeferredLongAttempts = async () => {
+                    if (deferredTargets.length === 0) return;
+                    const remainingCapacity = Math.max(
+                      0,
+                      MAX_SCENIC_ROUTE_ATTEMPTS - scenicRouteRequestsAttempted,
+                    );
+                    if (remainingCapacity === 0) return;
+                    const provisional = scoreAndSelectRouteCandidateCollection({
+                      candidates: rawCandidates,
+                      evidencePlaces,
+                      start,
+                      end,
+                      mood: moodIn,
+                      theme: themeIn,
+                      requestedExtraMinutes: data.extra_minutes,
+                      requiredStopCount: waypoints.length,
+                    }).selection;
+                    if (provisional.timeCommitmentTargetSatisfied) return;
+                    const resumed = await runSequentialLongAttempts({
+                      intendedTargets: deferredTargets.slice(0, remainingCapacity),
+                      maximumExtraMinutes: data.extra_minutes,
+                      adaptiveTarget: adaptiveDurationTargetMinutes,
+                      execute: executeLongAttempt,
+                    });
+                    deferredTargets = [];
+                    longAttemptExecutions.push(...resumed);
+                  };
                 } else {
                   const attemptRole = stage.attemptRoles.find(
                     (role) => role.targetExtraMinutes === stageTargets[0],
@@ -1544,6 +1641,11 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                       },
                     });
                     durationRefinementResult = orchestration.controller;
+                    if (!orchestration.controller.reachedTargetBand && resumeDeferredLongAttempts) {
+                      const resume = resumeDeferredLongAttempts;
+                      resumeDeferredLongAttempts = null;
+                      await resume();
+                    }
                     if (recoveryAwaitingRefinement && constructionRecoveryResult) {
                       const { classifyRecoveryRefinementOutcome } =
                         await import("./route-duration-refinement");

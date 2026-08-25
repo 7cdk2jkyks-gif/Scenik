@@ -347,11 +347,16 @@ export function planFamilyStructuralKey(input: {
   origin: LatLng;
   destination: LatLng;
   requiredStops: LatLng[];
+  anchors: LatLng[];
   sourceWaypointIds: string[];
   plan: ScenicCorridorPlan;
 }): string | null {
+  const construction = effectiveConstructionMetadata(input.plan, input.anchors);
   if (
-    ![input.origin, input.destination, ...input.requiredStops].every(finiteCoordinate) ||
+    ![input.origin, input.destination, ...input.requiredStops, ...input.anchors].every(
+      finiteCoordinate,
+    ) ||
+    construction == null ||
     input.plan.waypoints.length === 0 ||
     input.plan.waypoints.length > 2 ||
     input.sourceWaypointIds.length !== input.plan.waypoints.length ||
@@ -363,10 +368,14 @@ export function planFamilyStructuralKey(input: {
     origin: input.origin,
     destination: input.destination,
     requiredStops: input.requiredStops,
+    anchors: input.anchors,
     sourceWaypointIds: input.sourceWaypointIds,
     insertionTopology: input.plan.waypoints.map((waypoint) => waypoint.insertionIndex),
     kind: input.plan.kind,
     waypointCount: input.plan.waypoints.length,
+    waypointForm: construction.waypointForm,
+    progress: construction.progress,
+    orientation: construction.orientation,
     constructionParameter: "corridor-lateral-displacement-meters",
   });
 }
@@ -716,6 +725,26 @@ function createRequestLocalPlanFamilyWithProjection(
   };
 }
 
+/** Reuses a family only when its complete request-local structural key matches.
+ * The furthest verified member becomes the shaping source so safe downward
+ * calibration has the necessary geometric headroom. */
+export function registerRequestLocalPlanFamily(
+  registry: Map<string, RequestLocalPlanFamily>,
+  candidate: RequestLocalPlanFamily,
+): RequestLocalPlanFamily {
+  const existing = registry.get(candidate.structuralKey);
+  if (!existing) {
+    registry.set(candidate.structuralKey, candidate);
+    return candidate;
+  }
+  if (candidate.sourceDisplacementMeters > existing.sourceDisplacementMeters) {
+    const stableFamilyId = existing.familyId;
+    Object.assign(existing, candidate, { familyId: stableFamilyId });
+  }
+  existing.currentDisplacementMeters = existing.sourceDisplacementMeters;
+  return existing;
+}
+
 /** Builds the ordinary family first, then permits only a small, bounded
  * edge margin for calibration. The exact submitted plan and
  * request-local evidence identities remain the family source; near-pole and
@@ -746,6 +775,7 @@ export function deriveRouteShapingPlan(
       origin: family.origin,
       destination: family.destination,
       requiredStops: family.requiredStops,
+      anchors: family.anchors,
       sourceWaypointIds: family.sourceWaypointIds,
       plan: family.sourcePlan,
     }) !== family.structuralKey
@@ -1256,6 +1286,9 @@ export async function orchestrateDurationRefinement(input: {
 }) {
   const initialPass = scoreAndSelectRouteCandidateCollection(input);
   let controllerInvocations = 0;
+  const executableFamilyKeys = new Set(
+    input.relatedCandidates.map(({ family }) => family.familyId),
+  );
   const derivedObservations = input.relatedCandidates.flatMap((related) => {
     const observation = observationFromRelatedCandidate({ ...input, related });
     return observation ? [observation] : [];
@@ -1266,6 +1299,7 @@ export async function orchestrateDurationRefinement(input: {
     baselineDurationMinutes: input.candidates[0].directions.durationSeconds / 60,
     attemptsAlreadyUsed: input.attemptsAlreadyUsed,
     observations,
+    executableRelatedPlanKeys: executableFamilyKeys,
     maximumConstructionValue: input.maximumConstructionValue,
     construct: async (refinement) => {
       controllerInvocations += 1;
@@ -1493,6 +1527,7 @@ export async function runBoundedDurationRefinement(input: {
   baselineDurationMinutes: number;
   attemptsAlreadyUsed: number;
   observations: DurationConstructionObservation[];
+  executableRelatedPlanKeys?: ReadonlySet<string>;
   maximumConstructionValue: number;
   construct(input: {
     strategy: DurationRefinementStrategy;
@@ -1560,7 +1595,12 @@ export async function runBoundedDurationRefinement(input: {
       stateCounts: refinementStateCounts([]),
     };
   }
-  const safeObservations = input.observations.filter(isCalibrationSafeObservation);
+  const safeObservations = input.observations.filter(
+    (observation) =>
+      isCalibrationSafeObservation(observation) &&
+      (input.executableRelatedPlanKeys == null ||
+        input.executableRelatedPlanKeys.has(observation.relatedPlanKey)),
+  );
   const families = new Map<string, DurationConstructionObservation[]>();
   for (const observation of safeObservations) {
     const family = families.get(observation.relatedPlanKey) ?? [];
@@ -1673,10 +1713,19 @@ export async function runBoundedDurationRefinement(input: {
       MAX_UNBRACKETED_EXPANSION_RATIO,
       Math.max(1.1, desiredSeconds / Math.max(1, lower.actualAddedSeconds)),
     );
-    const constructionValue = Math.min(
+    let constructionValue = Math.min(
       input.maximumConstructionValue,
       bracketValue ?? lower.constructionValue * expansionRatio,
     );
+    if (
+      executions.some(
+        (execution) => Math.abs(execution.constructionValue - constructionValue) < 1e-6,
+      )
+    ) {
+      constructionValue = upper
+        ? constructionValue + (upper.constructionValue - constructionValue) / 2
+        : Math.min(input.maximumConstructionValue, constructionValue * 1.1);
+    }
     const boundedConstruction = upper
       ? constructionValue > lower.constructionValue && constructionValue < upper.constructionValue
       : constructionValue > lower.constructionValue;

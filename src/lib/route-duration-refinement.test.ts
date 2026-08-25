@@ -24,6 +24,7 @@ import {
   orchestrateDurationRefinement,
   planFamilyStructuralKey,
   recordRefinedProviderCandidate,
+  registerRequestLocalPlanFamily,
   runBoundedDurationRefinement,
   scoreAndSelectRouteCandidateCollection,
   selectConstructionRecoverySeed,
@@ -1344,6 +1345,11 @@ describe("bounded duration refinement", () => {
         { lat: 0, lng: 0.25 },
         { lat: 0, lng: 0.75 },
       ],
+      anchors: [
+        { lat: 0, lng: 0 },
+        { lat: 0, lng: 0.5 },
+        { lat: 0, lng: 1 },
+      ],
       sourceWaypointIds: ["evidence-1", "evidence-2"],
       plan: {
         ...sourcePlan,
@@ -1369,6 +1375,38 @@ describe("bounded duration refinement", () => {
       planFamilyStructuralKey({ ...base, sourceWaypointIds: ["evidence-1", "evidence-1"] }),
       null,
     );
+  });
+
+  it("groups only structurally compatible request-local families", () => {
+    const first = family({ familyId: "family-1" });
+    const compatible = family({ familyId: "family-2" });
+    assert.ok(first);
+    assert.ok(compatible);
+    const registry = new Map();
+    assert.equal(registerRequestLocalPlanFamily(registry, first), first);
+    assert.equal(registerRequestLocalPlanFamily(registry, compatible), first);
+    assert.equal(registry.size, 1);
+
+    const oppositePlan = {
+      ...compatible.sourcePlan,
+      waypoints: compatible.sourcePlan.waypoints.map((waypoint) => ({
+        ...waypoint,
+        lat: -waypoint.lat,
+      })),
+    };
+    const unrelated = createRequestLocalCalibrationFamily({
+      familyId: "family-3",
+      origin: compatible.origin,
+      destination: compatible.destination,
+      requiredStops: compatible.requiredStops,
+      anchors: compatible.anchors,
+      sourceWaypointIds: compatible.sourceWaypointIds,
+      plan: oppositePlan,
+    });
+    assert.ok(unrelated);
+    assert.notEqual(unrelated.structuralKey, first.structuralKey);
+    assert.equal(registerRequestLocalPlanFamily(registry, unrelated), unrelated);
+    assert.equal(registry.size, 2);
   });
 
   it("admits only a bounded edge-safe submitted construction for synthetic-zero calibration", () => {
@@ -1952,6 +1990,55 @@ describe("bounded duration refinement", () => {
       orchestration.finalPassWithoutRecordedCandidates.selection.timeTargetOutcome,
       "MEANINGFUL_FALLBACK",
     );
+  });
+
+  it("keeps family-null observations out of executable refinement selection", async () => {
+    const start = { lat: 0, lng: 0, formatted: "Start" };
+    const end = { lat: 0, lng: 1, formatted: "End" };
+    const baseline = computed([start, end], 3_600, 111_000);
+    let requests = 0;
+    const orchestration = await orchestrateDurationRefinement({
+      candidates: [
+        {
+          candidateId: "baseline-0",
+          explorationStage: null,
+          directions: baseline,
+          source: "fastest",
+          selectedWaypointReason: null,
+          intendedAddedMinutes: null,
+          constructionTargetMinutes: null,
+          durationTargetClassification: null,
+          scenicWaypoints: [],
+          routeShapeEligible: true,
+        },
+      ],
+      relatedCandidates: [],
+      existingObservations: [
+        observation("familyless-upper", 130, 40_000, {
+          relatedPlanKey: "submitted-familyless-upper",
+          withinBudget: false,
+        }),
+      ],
+      evidencePlaces: [],
+      start,
+      end,
+      mood: "Peaceful",
+      theme: "Forest",
+      requestedExtraMinutes: 120,
+      requiredStopCount: 0,
+      attemptsAlreadyUsed: 4,
+      maximumConstructionValue: 70_000,
+      explorationStage: 3,
+      request: () => {
+        requests += 1;
+        throw new Error("FAMILY_NULL_REQUEST_MUST_NOT_START");
+      },
+    });
+    assert.equal(requests, 0);
+    assert.equal(orchestration.controller.attempted, false);
+    assert.equal(orchestration.controller.stopReason, "NO_SAFE_CALIBRATION_UPPER");
+    assert.notEqual(orchestration.controller.stopReason, "NO_RELATED_PLAN_FAMILY");
+    assert.equal(orchestration.finalPass.selection.selected.candidateId, "baseline-0");
   });
 
   it("scores and selects all three live-shaped quality cases from response geometry", () => {

@@ -995,6 +995,11 @@ describe("budget-driven corridor exploration", () => {
       | "30-live"
       | "30-live-familyless"
       | "65-live"
+      | "80-short"
+      | "120-pattern-a"
+      | "120-pattern-b"
+      | "120-refinement-provider-failure"
+      | "120-refinement-rejected-response"
       | "recovery-65-live"
       | "invalid-index-spur"
       | "recovery"
@@ -1005,6 +1010,7 @@ describe("budget-driven corridor exploration", () => {
     const submittedWaypointCounts: number[] = [];
     const submittedShapingWaypoints: Array<Array<{ lat: number; lng: number }>> = [];
     const returnedGeometryByDuration = new Map<number, string>();
+    const returnedGeometryByCall = new Map<number, string>();
     const safePlaceTypes = [
       "woods",
       "historical_place",
@@ -1092,7 +1098,14 @@ describe("budget-driven corridor exploration", () => {
       searchNearbyScenicPlaces: async ({ center }: { center: { lat: number; lng: number } }) => {
         placesCalls += 1;
         if (activeFixture === "180" && placesCalls <= 7) return [fixedCollisionPlace];
-        if (activeFixture === "65-live" || activeFixture === "recovery-65-live")
+        if (
+          activeFixture === "65-live" ||
+          activeFixture === "recovery-65-live" ||
+          activeFixture === "80-short" ||
+          activeFixture.startsWith("120-pattern") ||
+          activeFixture === "120-refinement-provider-failure" ||
+          activeFixture === "120-refinement-rejected-response"
+        )
           return [
             {
               id: "sixty-five-left-woods",
@@ -1316,11 +1329,13 @@ describe("budget-driven corridor exploration", () => {
         alternatives?: boolean;
       }) => {
         const fixtureBaselineDurationSeconds =
-          activeFixture === "65-live"
-            ? 24_157
-            : activeFixture === "recovery-65-live"
-              ? 24_762
-              : baselineDurationSeconds;
+          activeFixture === "80-short"
+            ? 10 * 60
+            : activeFixture === "65-live"
+              ? 24_157
+              : activeFixture === "recovery-65-live"
+                ? 24_762
+                : baselineDurationSeconds;
         const fixtureStart = activeFixture === "30-live-familyless" ? familylessStart : start;
         const fixtureStop = activeFixture === "30-live-familyless" ? familylessStop : requiredStop;
         const fixtureEnd = activeFixture === "30-live-familyless" ? familylessEnd : end;
@@ -1390,21 +1405,32 @@ describe("budget-driven corridor exploration", () => {
                   ? [32.9 * 60, 31.9 * 60, 69.9 * 60, 35 * 60, 27 * 60]
                   : activeFixture === "65-live"
                     ? [58.3 * 60, 41.1 * 60, 78.3 * 60, 183.1 * 60, 59 * 60]
-                    : activeFixture === "recovery-65-live"
-                      ? [49.5 * 60, 49.5 * 60, 97.5 * 60, 146.5 * 60, 10.3 * 60, 59 * 60]
-                      : activeFixture.startsWith("30-live")
-                        ? [20.2 * 60, 59.9 * 60, 96.4 * 60, 27 * 60]
-                        : activeFixture === "invalid-index-spur"
-                          ? [32.9 * 60, 31.9 * 60, 69.9 * 60]
-                          : activeFixture === "recovery-over"
-                            ? [40 * 60, 55.9 * 60, 91 * 60, 40 * 60, 27 * 60]
-                            : activeFixture === "recovery-under"
-                              ? [40 * 60, 55.9 * 60, 91 * 60, 18 * 60, 27 * 60]
-                              : activeFixture === "recovery-invalid"
-                                ? [40 * 60, 55.9 * 60, 91 * 60, 45 * 60, 27 * 60]
-                                : [40 * 60, 55.9 * 60, 91 * 60, 27 * 60, 27 * 60];
+                    : activeFixture === "80-short"
+                      ? [20 * 60, 45 * 60, 81 * 60, 72 * 60]
+                      : activeFixture === "120-pattern-a"
+                        ? [33 * 60, 35 * 60, 228 * 60, 130 * 60, 70 * 60, 110 * 60]
+                        : activeFixture === "120-pattern-b"
+                          ? [33 * 60, 36 * 60, 210 * 60, 133 * 60, 69 * 60, 112 * 60]
+                          : activeFixture === "120-refinement-provider-failure" ||
+                              activeFixture === "120-refinement-rejected-response"
+                            ? [33 * 60, 36 * 60, 210 * 60, 133 * 60, 69 * 60, 77 * 60]
+                            : activeFixture === "recovery-65-live"
+                              ? [49.5 * 60, 49.5 * 60, 97.5 * 60, 146.5 * 60, 10.3 * 60, 59 * 60]
+                              : activeFixture.startsWith("30-live")
+                                ? [20.2 * 60, 59.9 * 60, 96.4 * 60, 27 * 60]
+                                : activeFixture === "invalid-index-spur"
+                                  ? [32.9 * 60, 31.9 * 60, 69.9 * 60]
+                                  : activeFixture === "recovery-over"
+                                    ? [40 * 60, 55.9 * 60, 91 * 60, 40 * 60, 27 * 60]
+                                    : activeFixture === "recovery-under"
+                                      ? [40 * 60, 55.9 * 60, 91 * 60, 18 * 60, 27 * 60]
+                                      : activeFixture === "recovery-invalid"
+                                        ? [40 * 60, 55.9 * 60, 91 * 60, 45 * 60, 27 * 60]
+                                        : [40 * 60, 55.9 * 60, 91 * 60, 27 * 60, 27 * 60];
         const addedSeconds =
           addedSecondsByOrdinal[Math.min(ordinal, addedSecondsByOrdinal.length) - 1];
+        if (activeFixture === "120-refinement-provider-failure" && ordinal === 5)
+          throw new Error("FICTIONAL_REFINEMENT_PROVIDER_FAILURE");
         const requestedPoints =
           activeFixture !== "180" &&
           ((activeFixture === "30" && ordinal >= 3) ||
@@ -1432,7 +1458,11 @@ describe("budget-driven corridor exploration", () => {
                 ].sort((a, b) => a.lng - b.lng),
                 fixtureEnd,
               ]
-            : (activeFixture === "65-live" && ordinal >= 5) ||
+            : ((activeFixture === "65-live" || activeFixture === "80-short") && ordinal >= 4) ||
+                ((activeFixture.startsWith("120-pattern") ||
+                  activeFixture === "120-refinement-provider-failure" ||
+                  activeFixture === "120-refinement-rejected-response") &&
+                  ordinal >= 5) ||
                 (activeFixture === "recovery-65-live" && ordinal === 6)
               ? [
                   fixtureStart,
@@ -1448,72 +1478,69 @@ describe("budget-driven corridor exploration", () => {
         const returnedPoints =
           activeFixture === "invalid-index-spur"
             ? [start, waypoints[0], start, ...waypoints.slice(1), end]
-            : activeFixture === "65-live" && ordinal === 1
+            : (activeFixture.startsWith("120-pattern") ||
+                  activeFixture === "120-refinement-provider-failure" ||
+                  activeFixture === "120-refinement-rejected-response") &&
+                ordinal === 3
               ? [start, waypoints[0], start, ...waypoints.slice(1), end]
-              : activeFixture === "65-live" && ordinal === 4
-                ? [start, { lat: 51, lng: -0.7 }, { lat: 51, lng: -0.9 }, ...waypoints, end]
-                : activeFixture === "recovery-65-live" && ordinal <= 2
-                  ? [start, waypoints[0], start, ...waypoints.slice(1), end]
-                  : activeFixture === "recovery-65-live" && ordinal <= 4
-                    ? [start, ...waypoints, waypoints[1] ?? waypoints[0], end]
-                    : activeFixture.startsWith("30-live") && ordinal === 1
-                      ? [
-                          fixtureStart,
-                          ...[
-                            ...waypoints,
-                            activeFixture === "30-live-familyless"
-                              ? { lat: 89.49, lng: -5 }
-                              : { lat: 51.04, lng: -0.5 },
-                            activeFixture === "30-live-familyless"
-                              ? { lat: 89.49, lng: 5 }
-                              : { lat: 51.04, lng: 0.5 },
-                          ].sort((a, b) => a.lng - b.lng),
-                          fixtureEnd,
-                        ]
-                      : activeFixture.startsWith("30-live") && ordinal === 2
+              : activeFixture === "65-live" && ordinal === 1
+                ? [start, waypoints[0], start, ...waypoints.slice(1), end]
+                : activeFixture === "65-live" && ordinal === 4
+                  ? [start, { lat: 51, lng: -0.7 }, { lat: 51, lng: -0.9 }, ...waypoints, end]
+                  : activeFixture === "recovery-65-live" && ordinal <= 2
+                    ? [start, waypoints[0], start, ...waypoints.slice(1), end]
+                    : activeFixture === "recovery-65-live" && ordinal <= 4
+                      ? [start, ...waypoints, waypoints[1] ?? waypoints[0], end]
+                      : activeFixture.startsWith("30-live") && ordinal === 1
                         ? [
                             fixtureStart,
-                            waypoints[0],
-                            fixtureStart,
-                            ...waypoints.slice(1),
+                            ...[
+                              ...waypoints,
+                              activeFixture === "30-live-familyless"
+                                ? { lat: 89.49, lng: -5 }
+                                : { lat: 51.04, lng: -0.5 },
+                              activeFixture === "30-live-familyless"
+                                ? { lat: 89.49, lng: 5 }
+                                : { lat: 51.04, lng: 0.5 },
+                            ].sort((a, b) => a.lng - b.lng),
                             fixtureEnd,
                           ]
-                        : activeFixture.startsWith("165") &&
-                            (ordinal <= 2 ||
-                              (ordinal >= 4 &&
-                                !(
-                                  activeFixture === "165-meaningful" &&
-                                  (ordinal === 4 || ordinal === 6)
-                                )))
-                          ? [start, waypoints[0], start, ...waypoints.slice(1), end]
-                          : activeFixture.startsWith("165") && (ordinal === 3 || ordinal === 6)
-                            ? [
-                                start,
-                                ...[
-                                  ...waypoints,
-                                  { lat: 51.04, lng: -0.5 },
-                                  { lat: 51.04, lng: 0.5 },
-                                  ...(activeFixture === "165-meaningful" && ordinal === 6
-                                    ? [
-                                        { lat: 50.6, lng: -0.4 },
-                                        { lat: 50.6, lng: 0 },
-                                        { lat: 50.6, lng: 0.4 },
-                                      ]
-                                    : []),
-                                ].sort((a, b) => a.lng - b.lng),
-                                end,
-                              ]
-                            : activeFixture.startsWith("recovery") && ordinal === 1
-                              ? [start, waypoints[0], start, ...waypoints.slice(1), end]
-                              : activeFixture.startsWith("recovery") && ordinal === 2
-                                ? [
-                                    start,
-                                    { lat: 51, lng: -0.7 },
-                                    { lat: 51, lng: -0.9 },
+                        : activeFixture.startsWith("30-live") && ordinal === 2
+                          ? [
+                              fixtureStart,
+                              waypoints[0],
+                              fixtureStart,
+                              ...waypoints.slice(1),
+                              fixtureEnd,
+                            ]
+                          : activeFixture.startsWith("165") &&
+                              (ordinal <= 2 ||
+                                (ordinal >= 4 &&
+                                  !(
+                                    activeFixture === "165-meaningful" &&
+                                    (ordinal === 4 || ordinal === 6)
+                                  )))
+                            ? [start, waypoints[0], start, ...waypoints.slice(1), end]
+                            : activeFixture.startsWith("165") && (ordinal === 3 || ordinal === 6)
+                              ? [
+                                  start,
+                                  ...[
                                     ...waypoints,
-                                    end,
-                                  ]
-                                : activeFixture === "30" && ordinal === 2
+                                    { lat: 51.04, lng: -0.5 },
+                                    { lat: 51.04, lng: 0.5 },
+                                    ...(activeFixture === "165-meaningful" && ordinal === 6
+                                      ? [
+                                          { lat: 50.6, lng: -0.4 },
+                                          { lat: 50.6, lng: 0 },
+                                          { lat: 50.6, lng: 0.4 },
+                                        ]
+                                      : []),
+                                  ].sort((a, b) => a.lng - b.lng),
+                                  end,
+                                ]
+                              : activeFixture.startsWith("recovery") && ordinal === 1
+                                ? [start, waypoints[0], start, ...waypoints.slice(1), end]
+                                : activeFixture.startsWith("recovery") && ordinal === 2
                                   ? [
                                       start,
                                       { lat: 51, lng: -0.7 },
@@ -1521,38 +1548,49 @@ describe("budget-driven corridor exploration", () => {
                                       ...waypoints,
                                       end,
                                     ]
-                                  : activeFixture.startsWith("recovery") && ordinal === 3
-                                    ? [start, ...waypoints, waypoints[1] ?? waypoints[0], end]
-                                    : activeFixture === "recovery-invalid" && ordinal === 4
+                                  : activeFixture === "30" && ordinal === 2
+                                    ? [
+                                        start,
+                                        { lat: 51, lng: -0.7 },
+                                        { lat: 51, lng: -0.9 },
+                                        ...waypoints,
+                                        end,
+                                      ]
+                                    : activeFixture.startsWith("recovery") && ordinal === 3
                                       ? [start, waypoints[0], start, ...waypoints.slice(1), end]
-                                      : activeFixture === "recovery-invalid" && ordinal === 5
-                                        ? [
-                                            start,
-                                            { lat: 51, lng: -0.7 },
-                                            { lat: 51, lng: -0.9 },
-                                            ...waypoints,
-                                            end,
-                                          ]
-                                        : (activeFixture === "180" &&
-                                              ordinal === 3 &&
-                                              waypoints.length >= 2) ||
-                                            (activeFixture === "30" &&
-                                              ordinal <= 2 &&
-                                              waypoints.length >= 2)
+                                      : activeFixture === "recovery-invalid" && ordinal === 4
+                                        ? [start, waypoints[0], start, ...waypoints.slice(1), end]
+                                        : activeFixture === "recovery-invalid" && ordinal === 5
                                           ? [
                                               start,
-                                              waypoints[1],
-                                              waypoints[0],
-                                              ...waypoints.slice(2),
+                                              { lat: 51, lng: -0.7 },
+                                              { lat: 51, lng: -0.9 },
+                                              ...waypoints,
                                               end,
                                             ]
-                                          : requestedPoints;
+                                          : (activeFixture === "180" &&
+                                                ordinal === 3 &&
+                                                waypoints.length >= 2) ||
+                                              (activeFixture === "30" &&
+                                                ordinal <= 2 &&
+                                                waypoints.length >= 2)
+                                            ? [
+                                                start,
+                                                waypoints[1],
+                                                waypoints[0],
+                                                ...waypoints.slice(2),
+                                                end,
+                                              ]
+                                            : requestedPoints;
         const directions = computed(
           returnedPoints,
           fixtureBaselineDurationSeconds + addedSeconds,
           activeFixture.startsWith("165") ? 140_000 : 150_000 + ordinal * 10_000,
         );
+        if (activeFixture === "120-refinement-rejected-response" && ordinal === 5)
+          return { ...directions, encodedPolyline: "" };
         returnedGeometryByDuration.set(directions.durationSeconds, directions.encodedPolyline);
+        returnedGeometryByCall.set(ordinal, directions.encodedPolyline);
         return directions;
       },
     }));
@@ -1677,7 +1715,7 @@ describe("budget-driven corridor exploration", () => {
           (candidate: { outcome: string }) => candidate.outcome === "INCOHERENT_ROUTE",
         ),
       );
-      assert.ok(result.scenic_score >= 60);
+      assert.ok(result.scenic_score >= 60, JSON.stringify(result.routeGenerationDiagnostics));
       assert.notEqual(result.selectedWinner, "fastest");
       assert.equal(result.directions.durationSeconds, result.selectedRouteDurationSeconds);
       assert.equal(
@@ -1834,7 +1872,7 @@ describe("budget-driven corridor exploration", () => {
             waypointCount: 2,
             form: "two-waypoint-arc",
             progress: "distributed",
-            orientation: "alternating-mixed",
+            orientation: "left",
           },
         ],
       );
@@ -1882,6 +1920,184 @@ describe("budget-driven corridor exploration", () => {
       );
       assert.equal(sixtyFiveSummary.refinement.stopReason, "TARGET_REACHED");
       assert.equal(sixtyFiveSummary.selected.addedSeconds, 59 * 60);
+
+      const runLongAllowanceFixture = async (
+        fixture:
+          | "80-short"
+          | "120-pattern-a"
+          | "120-pattern-b"
+          | "120-refinement-provider-failure"
+          | "120-refinement-rejected-response",
+        extraMinutes: number,
+      ) => {
+        activeFixture = fixture;
+        placesCalls = 0;
+        scenicRouteCalls = 0;
+        submittedWaypointCounts.length = 0;
+        submittedShapingWaypoints.length = 0;
+        returnedGeometryByDuration.clear();
+        returnedGeometryByCall.clear();
+        diagnosticLogs.length = 0;
+        return (
+          planScenicRoute as unknown as (input: {
+            data: {
+              start_address: string;
+              end_address: string;
+              mood: string;
+              theme: string;
+              extra_minutes: number;
+              stops: string[];
+            };
+            context: { userId: string; supabase: object };
+          }) => Promise<typeof result>
+        )({
+          data: {
+            start_address: "Origin",
+            end_address: "Destination",
+            mood: "Peaceful",
+            theme: "Forest",
+            extra_minutes: extraMinutes,
+            stops: ["Stop"],
+          },
+          context: { userId: "00000000-0000-4000-8000-000000000000", supabase: {} },
+        });
+      };
+
+      const shortEighty = await runLongAllowanceFixture("80-short", 80);
+      assert.ok(placesCalls <= 15);
+      assert.ok(scenicRouteCalls <= 6);
+      assert.equal(shortEighty.fastestRouteDurationSeconds, 10 * 60);
+      assert.equal(shortEighty.measuredExtraTimeSeconds, 72 * 60);
+      assert.equal(shortEighty.measuredExtraTimeSeconds / (80 * 60), 0.9);
+      assert.equal(
+        shortEighty.timeTargetOutcome,
+        "TARGET_MET",
+        JSON.stringify(shortEighty.routeGenerationDiagnostics),
+      );
+      const selectedEighty = shortEighty.routeGenerationDiagnostics.candidateEligibility.find(
+        (candidate) => candidate.selected,
+      );
+      assert.equal(selectedEighty?.actualAddedMinutes, 72);
+      assert.equal(
+        shortEighty.directions.encodedPolyline,
+        returnedGeometryByCall.get(scenicRouteCalls),
+      );
+      assert.ok(
+        shortEighty.routeGenerationDiagnostics.candidateEligibility.every(
+          (candidate) => (candidate.evidenceConsidered ?? 0) <= 70,
+        ),
+      );
+      const eightyOver = shortEighty.routeGenerationDiagnostics.candidateEligibility.find(
+        (candidate) => candidate.actualAddedMinutes === 81,
+      );
+      assert.equal(eightyOver?.budgetEligible, false);
+      assert.equal(eightyOver?.selected, false);
+
+      for (const [fixture, selectedAddedMinutes] of [
+        ["120-pattern-a", 110],
+        ["120-pattern-b", 112],
+      ] as const) {
+        const longResult = await runLongAllowanceFixture(fixture, 120);
+        assert.ok(placesCalls <= 15);
+        assert.equal(scenicRouteCalls, 6, JSON.stringify(longResult.routeGenerationDiagnostics));
+        assert.equal(longResult.scoringDiagnostics.scenicRouteRequestsAttempted, 6);
+        assert.equal(longResult.measuredExtraTimeSeconds, selectedAddedMinutes * 60);
+        assert.ok(longResult.measuredExtraTimeSeconds <= 120 * 60);
+        assert.equal(longResult.directions.encodedPolyline, returnedGeometryByCall.get(6));
+        assert.equal(
+          longResult.routeGenerationDiagnostics.durationRefinement?.providerRequestsStarted,
+          2,
+          JSON.stringify(longResult.routeGenerationDiagnostics),
+        );
+        assert.notEqual(
+          longResult.routeGenerationDiagnostics.durationRefinement?.stopReason,
+          "NO_RELATED_PLAN_FAMILY",
+        );
+        const upper = longResult.routeGenerationDiagnostics.candidateEligibility.find(
+          (candidate) => (candidate.actualAddedMinutes ?? 0) >= 130,
+        );
+        assert.equal(upper?.budgetEligible, false);
+        assert.equal(upper?.selected, false);
+        const selected = longResult.routeGenerationDiagnostics.candidateEligibility.find(
+          (candidate) => candidate.selected,
+        );
+        assert.ok(selected?.refinementAttemptNumber != null);
+        assert.equal(selected?.evidenceEligible, true);
+        assert.equal(selected?.qualityEligible, true);
+        assert.ok((selected?.evidenceMatchedToGeometry ?? 0) > 0);
+        assert.equal(selected?.actualAddedMinutes, selectedAddedMinutes);
+        assert.ok(
+          longResult.routeGenerationDiagnostics.candidateEligibility.every(
+            (candidate) => (candidate.evidenceConsidered ?? 0) <= 70,
+          ),
+        );
+        const ordinaryCandidates =
+          longResult.routeGenerationDiagnostics.candidateEligibility.filter(
+            (candidate) => candidate.refinementAttemptNumber == null,
+          );
+        assert.ok(ordinaryCandidates.some((candidate) => candidate.actualAddedMinutes === 33));
+        assert.ok(
+          ordinaryCandidates.some(
+            (candidate) =>
+              candidate.actualAddedMinutes === (fixture === "120-pattern-a" ? 228 : 210) &&
+              candidate.routeShapeRejectionReason === "WAYPOINT_SPUR",
+          ),
+        );
+        assert.ok(
+          ordinaryCandidates.some(
+            (candidate) =>
+              candidate.actualAddedMinutes === (fixture === "120-pattern-a" ? 130 : 133) &&
+              candidate.budgetEligible === false,
+          ),
+        );
+        assert.deepEqual(
+          longResult.routeGenerationDiagnostics.processedTargetMinutes,
+          [30, 60, 70, 90],
+        );
+        const refinementCandidates =
+          longResult.routeGenerationDiagnostics.candidateEligibility.filter(
+            (candidate) => candidate.refinementAttemptNumber != null,
+          );
+        assert.deepEqual(
+          refinementCandidates.map((candidate) => candidate.actualAddedMinutes),
+          fixture === "120-pattern-a" ? [70, 110] : [69, 112],
+        );
+        if (fixture === "120-pattern-b") {
+          assert.equal(
+            ordinaryCandidates.some((candidate) =>
+              [69, 77].includes(candidate.actualAddedMinutes ?? -1),
+            ),
+            false,
+          );
+        }
+      }
+
+      // Pattern B's former final +77 coarse target is intentionally displaced:
+      // +69 and +112 are fresh refinement responses after the executable +133 upper.
+      for (const [failureFixture, stopReason] of [
+        ["120-refinement-provider-failure", "PROVIDER_REQUEST_FAILED"],
+        ["120-refinement-rejected-response", "PROVIDER_RESPONSE_REJECTED"],
+      ] as const) {
+        const failedHandoff = await runLongAllowanceFixture(failureFixture, 120);
+        assert.equal(scenicRouteCalls, 6);
+        assert.equal(
+          failedHandoff.routeGenerationDiagnostics.durationRefinement?.stopReason,
+          stopReason,
+        );
+        assert.equal(
+          failedHandoff.routeGenerationDiagnostics.durationRefinement?.providerRequestsStarted,
+          1,
+        );
+        assert.ok(
+          failedHandoff.routeGenerationDiagnostics.candidateEligibility.some(
+            (candidate) =>
+              candidate.intendedTargetMinutes === 110 &&
+              candidate.refinementAttemptNumber == null &&
+              candidate.actualAddedMinutes === 77,
+          ),
+        );
+        assert.ok(placesCalls <= 15);
+      }
 
       activeFixture = "recovery-65-live";
       placesCalls = 0;
@@ -2036,10 +2252,10 @@ describe("budget-driven corridor exploration", () => {
       assert.equal(commitmentCandidate.provisionalTimeCommitmentCandidate, true);
       assert.equal(commitmentCandidate.selected, true);
       assert.equal(commitmentCandidate.finalSelectionReason, "TIME_COMMITMENT_TARGET_FALLBACK");
-      assert.equal(commitmentCandidate.scenicScore, 50);
-      assert.equal(commitmentCandidate.baselineScoreImprovement, 19);
+      assert.equal(commitmentCandidate.scenicScore, 56);
+      assert.equal(commitmentCandidate.baselineScoreImprovement, 25);
       assert.equal(commitment.selectedWinner, "scenik");
-      assert.equal(commitment.scenic_score, 50);
+      assert.equal(commitment.scenic_score, 56);
       assert.equal(commitment.measuredExtraTimeSeconds, 135 * 60);
       assert.equal(commitment.measuredExtraTimeSeconds / (165 * 60), 135 / 165);
       assert.equal(commitment.timeTargetOutcome, "TIME_COMMITMENT_TARGET_FALLBACK");
@@ -2108,7 +2324,7 @@ describe("budget-driven corridor exploration", () => {
       assert.equal(refinedCommitment.scoringDiagnostics.scenicRouteRequestsAttempted, 6);
       assert.equal(
         refinedCommitment.routeGenerationDiagnostics.durationRefinement?.providerRequestsStarted,
-        1,
+        2,
       );
       assert.equal(
         refinedCommitment.measuredExtraTimeSeconds,
@@ -2199,11 +2415,11 @@ describe("budget-driven corridor exploration", () => {
         (candidate) =>
           candidate.intendedTargetMinutes === 27 && candidate.actualAddedMinutes === 69.9,
       );
-      assert.ok(liveStyleSafeUpper);
+      assert.ok(liveStyleSafeUpper, JSON.stringify(downward.routeGenerationDiagnostics));
       assert.equal(liveStyleSafeUpper.routeShapeEligible, true);
       assert.equal(liveStyleSafeUpper.duplicateEligible, true);
-      assert.equal(liveStyleSafeUpper.effectiveWaypointCount, 2);
-      assert.equal(liveStyleSafeUpper.effectiveWaypointForm, "two-waypoint-arc");
+      assert.equal(liveStyleSafeUpper.effectiveWaypointCount, 1);
+      assert.equal(liveStyleSafeUpper.effectiveWaypointForm, "one-waypoint");
       assert.notEqual(liveStyleSafeUpper.effectiveProgress, null);
       assert.notEqual(liveStyleSafeUpper.effectiveOrientation, null);
       assert.equal(
@@ -2286,7 +2502,7 @@ describe("budget-driven corridor exploration", () => {
       });
       assert.equal(
         liveThirty.routeGenerationDiagnostics.durationRefinement?.providerRequestsStarted,
-        1,
+        2,
         JSON.stringify(liveThirty.routeGenerationDiagnostics),
       );
       assert.equal(
@@ -2299,7 +2515,7 @@ describe("budget-driven corridor exploration", () => {
         "TIME_COMMITMENT_TARGET_FALLBACK",
         JSON.stringify(liveThirty.routeGenerationDiagnostics),
       );
-      assert.equal(scenicRouteCalls, 4);
+      assert.equal(scenicRouteCalls, 5);
       const liveThirtyOrdinary = liveThirty.routeGenerationDiagnostics.candidateEligibility.filter(
         (candidate) => [20.2, 59.9, 96.4].includes(candidate.actualAddedMinutes ?? -1),
       );
@@ -2337,7 +2553,7 @@ describe("budget-driven corridor exploration", () => {
             shape: true,
             reason: null,
             affected: null,
-            waypointCount: 2,
+            waypointCount: 1,
             budget: false,
             selected: false,
           },
@@ -2403,7 +2619,7 @@ describe("budget-driven corridor exploration", () => {
       );
       assert.equal(
         familylessLiveThirty.routeGenerationDiagnostics.durationRefinement?.stopReason,
-        "NO_RELATED_PLAN_FAMILY",
+        "NO_SAFE_CALIBRATION_UPPER",
       );
       assert.deepEqual(familylessLiveThirty.routeGenerationDiagnostics.constructionRecovery, {
         attempted: true,
@@ -2413,14 +2629,14 @@ describe("budget-driven corridor exploration", () => {
         providerResponsesReturned: 1,
         providerRequestsFailed: 0,
         responsesEvaluated: 1,
-        stopReason: "TARGET_REACHED",
+        stopReason: "NO_DISTINCT_RECOVERY_CONSTRUCTION",
       });
-      assert.equal(scenicRouteCalls, 4);
-      assert.equal(familylessLiveThirty.measuredExtraTimeSeconds, 27 * 60);
-      assert.equal(familylessLiveThirty.timeTargetOutcome, "TIME_COMMITMENT_TARGET_FALLBACK");
+      assert.equal(scenicRouteCalls, 3);
+      assert.equal(familylessLiveThirty.measuredExtraTimeSeconds, 20.2 * 60);
+      assert.equal(familylessLiveThirty.timeTargetOutcome, "TIME_COMMITMENT_MEANINGFUL_FALLBACK");
       const recoveredCandidate =
         familylessLiveThirty.routeGenerationDiagnostics.candidateEligibility.find(
-          (candidate) => candidate.actualAddedMinutes === 27,
+          (candidate) => candidate.actualAddedMinutes === 20.2,
         );
       assert.ok(recoveredCandidate);
       assert.equal(recoveredCandidate.routeShapeEligible, true);

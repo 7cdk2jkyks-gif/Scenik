@@ -681,6 +681,21 @@ export function corridorKindForPlace(place: ScenicPlace): ScenicCorridorKind {
   return "other";
 }
 
+function waypointCorridorSide(
+  waypoint: ScenicWaypointPlan,
+  anchors: LatLng[],
+): "left" | "right" | null {
+  const start = anchors[waypoint.insertionIndex];
+  const end = anchors[waypoint.insertionIndex + 1];
+  if (!start || !end) return null;
+  const corridorBearing = initialBearingDegrees(start, end);
+  const waypointBearing = initialBearingDegrees(start, waypoint);
+  if (corridorBearing == null || waypointBearing == null) return null;
+  const difference = ((((waypointBearing - corridorBearing + 540) % 360) + 360) % 360) - 180;
+  if (Math.abs(Math.sin((difference * Math.PI) / 180)) < 1e-6) return null;
+  return difference < 0 ? "left" : "right";
+}
+
 export function buildCorridorPlans(input: {
   places: ScenicPlace[];
   anchors: LatLng[];
@@ -820,9 +835,31 @@ export function buildCorridorPlans(input: {
         return Math.min(...progress) < 0.5 && Math.max(...progress) > 0.5;
       })
     : formPlans;
-  // A missing role-specific cluster safely falls back to the requested waypoint
-  // form; it never invents an arbitrary coordinate or reorders required stops.
-  const rolePlans = progressPlans.length > 0 ? progressPlans : formPlans;
+  const progressCompatiblePlans = progressPlans.length > 0 ? progressPlans : formPlans;
+  const orientationPlans = input.attemptRole
+    ? progressCompatiblePlans.filter((plan) => {
+        if (plan.waypoints.length === 1) return true;
+        const sides = plan.waypoints.map((waypoint) =>
+          waypointCorridorSide(waypoint, input.anchors),
+        );
+        if (sides.some((side) => side == null)) return false;
+        if (input.attemptRole?.side === "left") return sides.every((side) => side === "left");
+        if (input.attemptRole?.side === "right") return sides.every((side) => side === "right");
+        return sides.length === 2 && new Set(sides).size === 2;
+      })
+    : progressCompatiblePlans;
+  const roleFallbackPlans =
+    input.attemptRole?.waypointForm === "two-waypoint-arc" && orientationPlans.length === 0
+      ? proposals.filter((plan) => {
+          if (plan.waypoints.length !== 1) return false;
+          if (input.attemptRole?.side === "alternating-arc") return true;
+          return waypointCorridorSide(plan.waypoints[0], input.anchors) === input.attemptRole?.side;
+        })
+      : [];
+  // Fail closed rather than spending a Routes request on a construction whose
+  // verified Places do not match the requested forward side/orientation. A
+  // one-waypoint fallback remains valid when no coherent requested arc exists.
+  const rolePlans = orientationPlans.length > 0 ? orientationPlans : roleFallbackPlans;
   const availablePlans = rolePlans
     .filter((plan) => !attempted.has(plan.signature))
     .sort((a, b) => Number(attemptedKinds.has(a.kind)) - Number(attemptedKinds.has(b.kind)));
