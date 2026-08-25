@@ -323,7 +323,7 @@ describe("route-generation diagnostic log", () => {
       outcomeClassification: "TARGET_MET",
       candidateEligibility: [],
       candidateScenicScores: [72],
-      finalSelectionReason: "TARGET_BAND_HIGHEST_SCENIC_QUALITY",
+      finalSelectionReason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       totalServerProcessingDurationMs: 2_100,
       coordinates: [51.7, -1.2],
       address: "Oxford",
@@ -429,7 +429,7 @@ describe("route-generation diagnostic log", () => {
       outcomeClassification: "TARGET_MET",
       candidateEligibility: [],
       candidateScenicScores: [82],
-      finalSelectionReason: "TARGET_BAND_HIGHEST_SCENIC_QUALITY",
+      finalSelectionReason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       totalServerProcessingDurationMs: 900,
     });
     assert.deepEqual(internalRouteDiagnosticResponse(false, diagnostic), {});
@@ -456,7 +456,7 @@ describe("route-generation diagnostic log", () => {
       outcomeClassification: "TARGET_MET",
       candidateEligibility: [],
       candidateScenicScores: [72, 76],
-      finalSelectionReason: "TARGET_BAND_HIGHEST_SCENIC_QUALITY",
+      finalSelectionReason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       totalServerProcessingDurationMs: 2_100,
       address: "Oxford",
       coordinates: [51.7, -1.2],
@@ -733,7 +733,7 @@ describe("route-generation diagnostic log", () => {
         },
       ],
       candidateScenicScores: [50],
-      finalSelectionReason: "TIME_COMMITMENT_TARGET_FALLBACK",
+      finalSelectionReason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       totalServerProcessingDurationMs: 1,
     });
     assert.equal(bounded.candidateEligibility[0].baselineScoreImprovement, 0);
@@ -982,7 +982,7 @@ describe("route-generation diagnostic log", () => {
           Record<string, unknown>,
       ],
       candidateScenicScores: [78],
-      finalSelectionReason: "TARGET_BAND_HIGHEST_SCENIC_QUALITY",
+      finalSelectionReason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       totalServerProcessingDurationMs: 3_327,
       durationRefinement: {
         attempted: true,

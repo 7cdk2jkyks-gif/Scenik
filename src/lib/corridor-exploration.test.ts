@@ -954,8 +954,8 @@ describe("budget-driven corridor exploration", () => {
     const medium = await runFixture(false);
     assert.equal(medium.selection.selected.directions.durationSeconds, 3_600 + 63 * 60);
     assert.equal(medium.selection.selected.directions.encodedPolyline, "medium-geometry");
-    assert.equal(medium.selection.timeTargetOutcome, "MEANINGFUL_FALLBACK");
-    assert.match(medium.presentation.explanation, /useful longer route/i);
+    assert.equal(medium.selection.timeTargetOutcome, "WEAK_ROUTE_SELECTED");
+    assert.match(medium.presentation.explanation, /worthwhile longer route/i);
 
     const refined = await runFixture(true);
     assert.equal(refined.selection.selected.directions.durationSeconds, 3_600 + 150 * 60);
@@ -2732,7 +2732,7 @@ describe("budget-driven corridor exploration", () => {
       assert.equal(commitmentCandidate.timeCommitmentEligible, true);
       assert.equal(commitmentCandidate.provisionalTimeCommitmentCandidate, true);
       assert.equal(commitmentCandidate.selected, true);
-      assert.equal(commitmentCandidate.finalSelectionReason, "TIME_COMMITMENT_TARGET_FALLBACK");
+      assert.equal(commitmentCandidate.finalSelectionReason, "TARGET_BAND_HIGHEST_TIME_FULFILMENT");
       assert.equal(commitmentCandidate.scenicScore, 47);
       assert.equal(commitmentCandidate.baselineScoreImprovement, 16);
       assert.equal(commitment.selectedWinner, "scenik");

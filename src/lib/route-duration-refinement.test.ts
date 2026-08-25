@@ -2160,7 +2160,7 @@ describe("bounded duration refinement", () => {
       food: 1,
       otherPoi: 1,
     });
-    assert.equal(second.selection.selected.candidateId, "live-65-quality");
+    assert.equal(second.selection.selected.candidateId, "live-65-target");
 
     const thirdTargetResponse = route("live-120-target", 1, 82, 0.1);
     const thirdQualityResponse = route("live-120-quality", 2, 42, -0.1);
@@ -2180,7 +2180,7 @@ describe("bounded duration refinement", () => {
     assert.equal(thirdQuality.score, 57);
     assert.equal(thirdQuality.directions, thirdQualityResponse.directions);
     assert.equal(thirdQuality.directions.durationSeconds, baselineSeconds + 42 * 60);
-    assert.equal(third.selection.selected.candidateId, "live-120-quality");
+    assert.equal(third.selection.selected.candidateId, "live-120-target");
   });
 
   it("executes the captured +30 downward fixture through Production recording and selection", async () => {

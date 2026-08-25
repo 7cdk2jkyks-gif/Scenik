@@ -1953,8 +1953,7 @@ export const planScenicRoute = createServerFn({ method: "POST" })
                   : diagnostic.score != null &&
                     diagnostic.score >= 60 &&
                     diagnostic.rejectionReason !== "EVIDENCE_FREE_ROUTE" &&
-                    diagnostic.rejectionReason !== "BELOW_ABSOLUTE_QUALITY_FLOOR" &&
-                    diagnostic.rejectionReason !== "BELOW_WEAK_QUALITY_GUARDRAIL",
+                    diagnostic.rejectionReason !== "BELOW_ABSOLUTE_QUALITY_FLOOR",
               preferredQualityEligible: diagnostic?.preferredQualityEligible ?? null,
               timeCommitmentEligible: diagnostic?.timeCommitmentEligible ?? null,
               baselineScoreImprovement: diagnostic?.baselineScoreImprovement ?? null,

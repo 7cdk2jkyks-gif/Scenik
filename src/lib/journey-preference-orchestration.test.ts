@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { GENERIC_SCENIC_TYPES } from "./journey-preferences";
 
 describe("preference-led Production route orchestration", () => {
   it("connects preference allocation, feasibility, association, scoring and selection", async () => {
@@ -55,15 +56,37 @@ describe("preference-led Production route orchestration", () => {
         endLng: point.lng,
       })),
     });
-    type Scenario = "preference" | "fallback" | "duplicates" | "neutral" | "unknown" | "loss";
+    type Scenario =
+      | "preference"
+      | "fallback"
+      | "duplicates"
+      | "neutral"
+      | "unknown"
+      | "loss"
+      | "no-preference-time";
     type CandidateDiagnostic = {
+      actualAddedMinutes?: number;
+      allowanceUtilisation?: number;
+      baselineScoreImprovement?: number;
+      budgetEligible?: boolean;
       candidateSource?: string;
+      duplicateEligible?: boolean;
       evidenceConsidered?: number;
+      evidenceEligible?: boolean;
       evidenceMatchedToGeometry?: number;
       evidenceMatchedThroughWaypoints?: number;
       moodEvidenceCount?: number;
+      naturalEvidenceCount?: number;
+      preferredQualityEligible?: boolean;
+      qualityEligible?: boolean;
+      rejectionReason?: string | null;
+      routeShapeEligible?: boolean;
+      routeShapeRejectionReason?: string | null;
+      scenicScore?: number;
       selected?: boolean;
       themeEvidenceCount?: number;
+      timeCommitmentEligible?: boolean;
+      waypointSpurDetected?: boolean;
     };
     type OrchestrationResult = {
       directions: { durationSeconds: number };
@@ -77,6 +100,7 @@ describe("preference-led Production route orchestration", () => {
     let placesCalls = 0;
     let routeCalls = 0;
     let includedTypeCalls: string[][] = [];
+    let returnedPrimaryTypeCalls: string[][] = [];
     let submitted: Array<Array<{ lat: number; lng: number }>> = [];
     const preferencePlaces = [
       ...Array.from({ length: 8 }, (_, index) => ({
@@ -109,6 +133,19 @@ describe("preference-led Production route orchestration", () => {
       id: `generic-${index}`,
       lat: 51.03 + index * 0.004,
       lng: -0.45 + index * 0.18,
+      primaryType,
+      types: [primaryType],
+      rating: 4.5,
+      userRatingCount: 50,
+    }));
+    const noPreferenceTypes = Array.from(
+      { length: 18 },
+      (_, index) => GENERIC_SCENIC_TYPES[index % GENERIC_SCENIC_TYPES.length],
+    );
+    const noPreferencePlaces = noPreferenceTypes.map((primaryType, index) => ({
+      id: `no-preference-${index}`,
+      lat: 51 + (index % 2 === 0 ? 0.22 : -0.2),
+      lng: -0.82 + index * 0.15,
       primaryType,
       types: [primaryType],
       rating: 4.5,
@@ -148,16 +185,26 @@ describe("preference-led Production route orchestration", () => {
         placesCalls += 1;
         includedTypeCalls.push([...input.includedTypes]);
         const preferenceSearch = input.includedTypes.includes("woods");
-        let places =
-          scenario === "preference" || scenario === "loss"
-            ? preferencePlaces
-            : scenario === "duplicates" && preferenceSearch
-              ? [preferencePlaces[0], preferencePlaces[0]]
-              : preferenceSearch
-                ? []
-                : genericPlaces;
-        if (reversePlaces) places = [...places].reverse();
-        return places;
+        const places =
+          scenario === "no-preference-time"
+            ? noPreferencePlaces
+            : scenario === "preference" || scenario === "loss"
+              ? preferencePlaces
+              : scenario === "duplicates" && preferenceSearch
+                ? [preferencePlaces[0], preferencePlaces[0]]
+                : preferenceSearch
+                  ? []
+                  : genericPlaces;
+        const requestedTypes = new Set(input.includedTypes);
+        const providerFilteredPlaces =
+          scenario === "no-preference-time"
+            ? places.filter((place) => requestedTypes.has(place.primaryType))
+            : places;
+        if (scenario === "no-preference-time") {
+          assert.ok(providerFilteredPlaces.every((place) => requestedTypes.has(place.primaryType)));
+        }
+        returnedPrimaryTypeCalls.push(providerFilteredPlaces.map((place) => place.primaryType));
+        return reversePlaces ? [...providerFilteredPlaces].reverse() : providerFilteredPlaces;
       },
       computeDirections: async (input: {
         waypoints?: Array<{ lat: number; lng: number }>;
@@ -168,11 +215,31 @@ describe("preference-led Production route orchestration", () => {
         }
         routeCalls += 1;
         submitted.push(input.waypoints.map((point) => ({ ...point })));
+        const noPreferenceTime = scenario === "no-preference-time";
         const returnedPoints =
           scenario === "loss"
             ? [origin, { lat: 50.98, lng: 0 }, destination]
-            : [origin, ...input.waypoints, destination];
-        return directions(returnedPoints, baselineSeconds + 8 * 60);
+            : noPreferenceTime && routeCalls > 1
+              ? [
+                  origin,
+                  ...[
+                    ...noPreferencePlaces.map(({ lat, lng }) => ({ lat, lng })),
+                    ...input.waypoints,
+                  ].sort((a, b) => a.lng - b.lng),
+                  destination,
+                ]
+              : noPreferenceTime
+                ? [
+                    origin,
+                    ...[
+                      ...noPreferencePlaces.slice(0, 4).map(({ lat, lng }) => ({ lat, lng })),
+                      ...input.waypoints,
+                    ].sort((a, b) => a.lng - b.lng),
+                    destination,
+                  ]
+                : [origin, ...input.waypoints, destination];
+        const addedMinutes = noPreferenceTime ? (routeCalls === 1 ? 110 : 50) : 8;
+        return directions(returnedPoints, baselineSeconds + addedMinutes * 60);
       },
     }));
 
@@ -182,10 +249,11 @@ describe("preference-led Production route orchestration", () => {
       const { planScenicRoute } = await import(
         `./routes.functions?preference-orchestration=${Date.now()}`
       );
-      const run = async (mood: string, theme: string) => {
+      const run = async (mood: string, theme: string, extraMinutes = 10) => {
         placesCalls = 0;
         routeCalls = 0;
         includedTypeCalls = [];
+        returnedPrimaryTypeCalls = [];
         submitted = [];
         return (
           planScenicRoute as unknown as (input: {
@@ -205,7 +273,7 @@ describe("preference-led Production route orchestration", () => {
             end_address: "Destination",
             mood,
             theme,
-            extra_minutes: 10,
+            extra_minutes: extraMinutes,
             stops: [],
           },
           context: { userId: "00000000-0000-4000-8000-000000000000", supabase: {} },
@@ -285,6 +353,63 @@ describe("preference-led Production route orchestration", () => {
       assert.equal(routeCalls, 0);
       assert.equal(unknownScore, none.scenic_score);
       assertBounds(none);
+
+      scenario = "no-preference-time";
+      result = await run("", "", 120);
+      const generatedCandidates = result.routeGenerationDiagnostics.candidateEligibility.filter(
+        (candidate) => candidate.candidateSource === "scenik",
+      );
+      const selectedNoPreference = generatedCandidates.find((candidate) => candidate.selected);
+      const shorterHigherScore = generatedCandidates.find(
+        (candidate) =>
+          candidate.actualAddedMinutes === 50 &&
+          (candidate.scenicScore ?? -1) > (selectedNoPreference?.scenicScore ?? Number.MAX_VALUE),
+      );
+      assert.ok(selectedNoPreference, JSON.stringify(generatedCandidates));
+      assert.equal(selectedNoPreference.actualAddedMinutes, 110);
+      assert.ok((selectedNoPreference.scenicScore ?? 0) >= 40);
+      assert.ok((selectedNoPreference.scenicScore ?? 100) < 60);
+      assert.equal(selectedNoPreference.duplicateEligible, true);
+      assert.equal(selectedNoPreference.budgetEligible, true);
+      assert.equal(selectedNoPreference.evidenceEligible, true);
+      assert.equal(selectedNoPreference.routeShapeEligible, true);
+      assert.equal(selectedNoPreference.preferredQualityEligible, false);
+      assert.equal(selectedNoPreference.timeCommitmentEligible, true);
+      assert.equal(selectedNoPreference.moodEvidenceCount, 0);
+      assert.equal(selectedNoPreference.themeEvidenceCount, 0);
+      assert.ok((selectedNoPreference.naturalEvidenceCount ?? 0) > 0);
+      assert.ok(shorterHigherScore);
+      assert.equal(shorterHigherScore.actualAddedMinutes, 50);
+      assert.equal(shorterHigherScore.allowanceUtilisation, 50 / 120);
+      assert.equal(shorterHigherScore.duplicateEligible, true);
+      assert.equal(shorterHigherScore.budgetEligible, true);
+      assert.equal(shorterHigherScore.evidenceEligible, true);
+      assert.equal(shorterHigherScore.routeShapeEligible, true);
+      assert.equal(shorterHigherScore.routeShapeRejectionReason, null);
+      assert.equal(shorterHigherScore.waypointSpurDetected, false);
+      assert.equal(shorterHigherScore.qualityEligible, true);
+      assert.equal(shorterHigherScore.preferredQualityEligible, true);
+      assert.equal(shorterHigherScore.timeCommitmentEligible, true);
+      assert.ok((shorterHigherScore.baselineScoreImprovement ?? 0) >= 6);
+      assert.ok((shorterHigherScore.scenicScore ?? 0) >= 60);
+      assert.equal(shorterHigherScore.moodEvidenceCount, 0);
+      assert.equal(shorterHigherScore.themeEvidenceCount, 0);
+      assert.equal(shorterHigherScore.rejectionReason, "LOWER_TIME_FULFILMENT_BAND");
+      assert.equal(result.selectedRouteDurationSeconds, baselineSeconds + 110 * 60);
+      assert.equal(result.directions.durationSeconds, result.selectedRouteDurationSeconds);
+      assert.equal(result.selectedWinner, "scenik");
+      assert.ok(
+        includedTypeCalls.every(
+          (types) => JSON.stringify(types) === JSON.stringify(GENERIC_SCENIC_TYPES),
+        ),
+      );
+      assert.equal(includedTypeCalls.length, returnedPrimaryTypeCalls.length);
+      assert.ok(
+        returnedPrimaryTypeCalls.every((returnedTypes, index) =>
+          returnedTypes.every((type) => includedTypeCalls[index].includes(type)),
+        ),
+      );
+      assertBounds(result);
 
       scenario = "loss";
       result = await run("Adventurous", "Forest");

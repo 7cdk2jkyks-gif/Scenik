@@ -14,7 +14,6 @@ import {
   routesAreMeaningfullyDifferent,
   selectRouteCandidate,
   MIN_TARGET_UTILISATION,
-  TIME_TARGET_SCENIC_QUALITY_GUARDRAIL,
   type ScoredRouteCandidate,
 } from "./route-selection";
 
@@ -81,28 +80,28 @@ describe("selectRouteCandidate", () => {
         selected: "boundary-2",
         eligible: true,
         timeCommitmentEligible: true,
-        reason: "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION",
+        reason: "WEAK_ROUTE_BEST_BALANCE",
       },
       {
         addedSeconds: 4_499,
         selected: "boundary-3",
         eligible: true,
         timeCommitmentEligible: true,
-        reason: "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION",
+        reason: "TIME_COMMITMENT_MEANINGFUL_FALLBACK",
       },
       {
         addedSeconds: 4_500,
         selected: "boundary-4",
         eligible: true,
         timeCommitmentEligible: true,
-        reason: "TIME_COMMITMENT_TARGET_FALLBACK",
+        reason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       },
       {
         addedSeconds: 6_000,
         selected: "boundary-5",
         eligible: true,
         timeCommitmentEligible: true,
-        reason: "TIME_COMMITMENT_TARGET_FALLBACK",
+        reason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
       },
       {
         addedSeconds: 6_001,
@@ -121,10 +120,10 @@ describe("selectRouteCandidate", () => {
     });
 
     const scoreCases = [
-      { score: 49.999, preferred: false, reason: "TIME_COMMITMENT_TARGET_FALLBACK" },
-      { score: 50, preferred: false, reason: "TIME_COMMITMENT_TARGET_FALLBACK" },
-      { score: 59.999, preferred: false, reason: "TIME_COMMITMENT_TARGET_FALLBACK" },
-      { score: 60, preferred: true, reason: "TARGET_BAND_HIGHEST_SCENIC_QUALITY" },
+      { score: 49.999, preferred: false, reason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT" },
+      { score: 50, preferred: false, reason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT" },
+      { score: 59.999, preferred: false, reason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT" },
+      { score: 60, preferred: true, reason: "TARGET_BAND_HIGHEST_TIME_FULFILMENT" },
     ] as const;
     scoreCases.forEach((expected, offset) => {
       const result = evaluate(scenic(20 + offset, 4_500, expected.score));
@@ -189,14 +188,14 @@ describe("selectRouteCandidate", () => {
     assert.equal(
       selectRouteCandidate([baseline, scoreFortyNineTarget, scoreFiftyMeaningful], allowanceMinutes)
         .selected.candidateId,
-      "boundary-42",
+      "boundary-43",
     );
     assert.equal(
       selectRouteCandidate([baseline, scoreFortyNineTarget], allowanceMinutes).selected.candidateId,
       "boundary-43",
     );
   });
-  it("applies the live-shaped balanced quality hierarchy before lower-quality utilisation", () => {
+  it("applies explicit time-intent bands before scenic-quality differences", () => {
     const evidence = {
       natural: 1,
       historic: 0,
@@ -233,8 +232,8 @@ describe("selectRouteCandidate", () => {
       ],
       65,
     );
-    assert.equal(qualityWins.selected.candidateId, "live-2");
-    assert.equal(qualityWins.timeTargetOutcome, "MEANINGFUL_FALLBACK");
+    assert.equal(qualityWins.selected.candidateId, "live-1");
+    assert.equal(qualityWins.timeTargetOutcome, "TIME_COMMITMENT_TARGET_FALLBACK");
 
     const thirdBaseline = 20_000;
     const floorWins = selectRouteCandidate(
@@ -245,8 +244,109 @@ describe("selectRouteCandidate", () => {
       ],
       120,
     );
-    assert.equal(floorWins.selected.candidateId, "live-2");
-    assert.equal(floorWins.timeTargetOutcome, "MEANINGFUL_FALLBACK");
+    assert.equal(floorWins.selected.candidateId, "live-1");
+    assert.equal(floorWins.timeTargetOutcome, "TIME_COMMITMENT_MEANINGFUL_FALLBACK");
+  });
+
+  it("honours explicit extra-time intent across strong, meaningful, weak and zero bands", () => {
+    const baselineSeconds = 6 * 60 * 60 + 35 * 60;
+    const baseline = candidate(0, baselineSeconds, 30);
+    const added = (index: number, minutes: number, score: number) =>
+      candidate(index, baselineSeconds + minutes * 60, score);
+
+    const motivatingCandidates = [baseline, added(1, 117.5, 49), added(2, 53.9, 69)];
+    const motivating = selectRouteCandidate(motivatingCandidates, 120);
+    assert.equal(motivating.selected.originalIndex, 1);
+    assert.equal(motivating.measuredExtraTimeSeconds, 117.5 * 60);
+    assert.equal(motivating.timeTargetOutcome, "TIME_COMMITMENT_TARGET_FALLBACK");
+    const motivatingDiagnostics = candidateSelectionDiagnostics(
+      motivatingCandidates,
+      motivating,
+      120,
+    );
+    assert.equal(
+      motivatingDiagnostics.find(({ originalIndex }) => originalIndex === 1)?.selectionReason,
+      "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
+    );
+    assert.equal(
+      motivatingDiagnostics.find(({ originalIndex }) => originalIndex === 2)?.rejectionReason,
+      "LOWER_TIME_FULFILMENT_BAND",
+    );
+
+    assert.equal(
+      selectRouteCandidate([baseline, added(3, 110, 50), added(4, 35, 80)], 120).selected
+        .originalIndex,
+      3,
+    );
+    const sameBandCandidates = [baseline, added(5, 95, 75), added(6, 115, 55)];
+    const sameBand = selectRouteCandidate(sameBandCandidates, 120);
+    assert.equal(sameBand.selected.originalIndex, 6);
+    assert.equal(
+      candidateSelectionDiagnostics(sameBandCandidates, sameBand, 120).find(
+        ({ originalIndex }) => originalIndex === 5,
+      )?.rejectionReason,
+      "LOWER_UTILISATION",
+    );
+    const equalUtilisationCandidates = [baseline, added(13, 100, 60), added(14, 100, 70)];
+    const equalUtilisation = selectRouteCandidate(equalUtilisationCandidates, 120);
+    assert.equal(equalUtilisation.selected.originalIndex, 14);
+    assert.equal(
+      candidateSelectionDiagnostics(equalUtilisationCandidates, equalUtilisation, 120).find(
+        ({ originalIndex }) => originalIndex === 13,
+      )?.rejectionReason,
+      "LOWER_SCENIC_SCORE",
+    );
+    const deterministicCandidates = [baseline, added(15, 100, 70), added(16, 100, 70)];
+    const deterministic = selectRouteCandidate(deterministicCandidates, 120);
+    assert.equal(deterministic.selected.originalIndex, 15);
+    assert.equal(
+      candidateSelectionDiagnostics(deterministicCandidates, deterministic, 120).find(
+        ({ originalIndex }) => originalIndex === 16,
+      )?.rejectionReason,
+      "DETERMINISTIC_TIEBREAK",
+    );
+    assert.equal(
+      selectRouteCandidate([baseline, added(7, 70, 60), added(8, 45, 80)], 120).selected
+        .originalIndex,
+      7,
+    );
+    const floorCandidates = [baseline, added(9, 118, 39), added(10, 65, 60)];
+    const floor = selectRouteCandidate(floorCandidates, 120);
+    assert.equal(floor.selected.originalIndex, 10);
+    assert.equal(
+      candidateSelectionDiagnostics(floorCandidates, floor, 120).find(
+        ({ originalIndex }) => originalIndex === 9,
+      )?.rejectionReason,
+      "BELOW_ABSOLUTE_QUALITY_FLOOR",
+    );
+
+    const genericEvidence = {
+      natural: 1,
+      historic: 0,
+      cultural: 0,
+      coastal: 0,
+      viewpoint: 0,
+      wildlife: 0,
+      food: 0,
+      otherPoi: 0,
+    };
+    const genericLong = {
+      ...added(11, 110, 50),
+      source: "scenik" as const,
+      evidence: genericEvidence,
+      routeShapeEligible: true,
+    };
+    const genericShort = {
+      ...added(12, 40, 75),
+      source: "scenik" as const,
+      evidence: genericEvidence,
+      routeShapeEligible: true,
+    };
+    assert.equal(
+      selectRouteCandidate([baseline, genericLong, genericShort], 120).selected.originalIndex,
+      11,
+    );
+    assert.equal(selectRouteCandidate([baseline, genericLong], 0).selected.originalIndex, 0);
   });
   it("selects the captured safe +135 score-50 time commitment over a score-31 baseline", () => {
     const baselineSeconds = 24_307;
@@ -280,7 +380,7 @@ describe("selectRouteCandidate", () => {
     assert.equal(diagnostic.timeCommitmentEligible, true);
     assert.equal(diagnostic.baselineScoreImprovement, 19);
     assert.equal(diagnostic.provisionalTimeCommitmentCandidate, true);
-    assert.equal(diagnostic.selectionReason, "TIME_COMMITMENT_TARGET_FALLBACK");
+    assert.equal(diagnostic.selectionReason, "TARGET_BAND_HIGHEST_TIME_FULFILMENT");
   });
 
   it("keeps time commitment fallback bounded by score, improvement, evidence, shape and budget", () => {
@@ -337,7 +437,9 @@ describe("selectRouteCandidate", () => {
       selectRouteCandidate([baseline, route], allowance).timeTargetOutcome;
 
     assert.equal(outcome(scenic(1, 2_099, 40)), "BASELINE_FALLBACK");
-    assert.equal(outcome(scenic(2, 2_100, 40)), "TIME_COMMITMENT_MEANINGFUL_FALLBACK");
+    assert.equal(outcome(scenic(2, 2_100, 40)), "WEAK_ROUTE_SELECTED");
+    assert.equal(outcome(scenic(20, 2_999, 40)), "WEAK_ROUTE_SELECTED");
+    assert.equal(outcome(scenic(21, 3_000, 40)), "TIME_COMMITMENT_MEANINGFUL_FALLBACK");
     assert.equal(outcome(scenic(3, 4_499, 40)), "TIME_COMMITMENT_MEANINGFUL_FALLBACK");
     assert.equal(outcome(scenic(4, 4_500, 40)), "TIME_COMMITMENT_TARGET_FALLBACK");
     assert.equal(outcome(scenic(5, 6_000, 40)), "TIME_COMMITMENT_TARGET_FALLBACK");
@@ -405,14 +507,14 @@ describe("selectRouteCandidate", () => {
     );
   });
 
-  it("prefers later score-60 quality and keeps time-commitment ties deterministic", () => {
+  it("prefers utilisation within a strong band and keeps complete ties deterministic", () => {
     const baselineSeconds = 24_307;
     const baseline = candidate(0, baselineSeconds, 31);
     const provisional = candidate(3, baselineSeconds + 135 * 60, 50);
     const preferred = candidate(5, baselineSeconds + 130 * 60, 65);
     assert.equal(
       selectRouteCandidate([baseline, provisional, preferred], 165).selected.originalIndex,
-      5,
+      3,
     );
 
     const first = candidate(7, baselineSeconds + 135 * 60, 50, 40_000);
@@ -457,7 +559,7 @@ describe("selectRouteCandidate", () => {
     );
   });
 
-  it("models the captured 30-minute quality guardrail with stable candidate lineage", () => {
+  it("models the captured 30-minute weak fallback with stable candidate lineage", () => {
     const baselineSeconds = 21_600;
     const captured = [
       { id: "google-alternative-1", added: 11.8, score: 73 },
@@ -477,12 +579,11 @@ describe("selectRouteCandidate", () => {
     const diagnostics = candidateSelectionDiagnostics(candidates, selection, 30);
 
     assert.equal(selection.selected.candidateId, "google-alternative-1");
-    assert.equal(selection.timeTargetOutcome, "MEANINGFUL_FALLBACK");
+    assert.equal(selection.timeTargetOutcome, "WEAK_ROUTE_SELECTED");
     assert.equal(
       diagnostics.find((item) => item.candidateId === "scenic-stage-4")?.rejectionReason,
       "BELOW_ABSOLUTE_QUALITY_FLOOR",
     );
-    assert.equal(73 - 42 > TIME_TARGET_SCENIC_QUALITY_GUARDRAIL, true);
     assert.ok(
       Math.abs(
         candidateBudgetUtilisation(baselineSeconds, baselineSeconds + 25.4 * 60, 30) - 25.4 / 30,
@@ -640,12 +741,12 @@ describe("selectRouteCandidate", () => {
     assert.equal(eightyFive.selected.originalIndex, 1);
   });
 
-  it("allows a materially better +15-minute route to beat a weaker +28-minute route", () => {
+  it("uses utilisation before score within the weak time-intent band", () => {
     const result = selectRouteCandidate(
       [candidate(0, 3_600, 70), candidate(1, 4_500, 90), candidate(2, 5_280, 82)],
       85,
     );
-    assert.equal(result.selected.originalIndex, 1);
+    assert.equal(result.selected.originalIndex, 2);
     assert.equal(
       candidateSelectionDiagnostics(
         [candidate(0, 3_600, 70), candidate(1, 4_500, 90), candidate(2, 5_280, 82)],
@@ -690,7 +791,7 @@ describe("selectRouteCandidate", () => {
     );
   });
 
-  it("uses scenic quality rather than duration within the target band", () => {
+  it("uses utilisation before scenic quality within the target band", () => {
     const result = selectRouteCandidate(
       [
         candidate(0, 3_600, 70),
@@ -700,7 +801,7 @@ describe("selectRouteCandidate", () => {
       ],
       85,
     );
-    assert.equal(result.selected.originalIndex, 2);
+    assert.equal(result.selected.originalIndex, 3);
     assert.equal(
       candidateSelectionDiagnostics(
         [
@@ -712,7 +813,7 @@ describe("selectRouteCandidate", () => {
         result,
         85,
       ).find((item) => item.selected)?.selectionReason,
-      "TARGET_BAND_HIGHEST_SCENIC_QUALITY",
+      "TARGET_BAND_HIGHEST_TIME_FULFILMENT",
     );
   });
 
@@ -782,7 +883,7 @@ describe("selectRouteCandidate", () => {
           duplicate: false,
           eligible: true,
           selected: false,
-          rejectionReason: "LOWER_UTILISATION_OR_TIEBREAK",
+          rejectionReason: "BASELINE_NOT_SELECTED",
         },
         {
           originalIndex: 1,
@@ -846,7 +947,6 @@ describe("selectRouteCandidate", () => {
   it("treats 75% as the named lower bound for target fulfilment", () => {
     assert.equal(MIN_TARGET_UTILISATION, 0.75);
     assert.equal(MIN_ACCEPTABLE_TARGET_SCORE, 60);
-    assert.equal(TIME_TARGET_SCENIC_QUALITY_GUARDRAIL, 6);
   });
 
   it("selects +70 over +15 and +28 for an 85-minute target when quality is acceptable", () => {
@@ -954,7 +1054,7 @@ describe("selectRouteCandidate", () => {
       180,
     );
     assert.equal(result.selected.originalIndex, 2);
-    assert.equal(result.timeTargetOutcome, "MEANINGFUL_FALLBACK");
+    assert.equal(result.timeTargetOutcome, "WEAK_ROUTE_SELECTED");
   });
 
   it("rejects a sub-60 meaningful route and applies weak fallback policy", () => {
@@ -984,12 +1084,12 @@ describe("selectRouteCandidate", () => {
     );
   });
 
-  it("uses score within the target band and utilisation within the meaningful band", () => {
+  it("uses utilisation within both target and meaningful bands", () => {
     const target = selectRouteCandidate(
       [candidate(0, 3_600, 78), candidate(1, 10_800, 75), candidate(2, 12_600, 72)],
       150,
     );
-    assert.equal(target.selected.originalIndex, 1);
+    assert.equal(target.selected.originalIndex, 2);
     const meaningful = selectRouteCandidate(
       [candidate(0, 3_600, 78), candidate(1, 7_380, 70), candidate(2, 9_000, 68)],
       180,
@@ -998,14 +1098,11 @@ describe("selectRouteCandidate", () => {
     assert.equal(meaningful.timeTargetOutcome, "MEANINGFUL_FALLBACK");
   });
 
-  it("retains the six-point guardrail only for weak utilisation", () => {
+  it("selects a worthwhile weak-utilisation route when no stronger band exists", () => {
     const input = [candidate(0, 3_600, 78), candidate(1, 3_960, 78), candidate(2, 6_600, 71)];
     const result = selectRouteCandidate(input, 180);
-    assert.equal(result.selected.originalIndex, 1);
-    assert.equal(
-      candidateSelectionDiagnostics(input, result, 180)[2].rejectionReason,
-      "BELOW_WEAK_QUALITY_GUARDRAIL",
-    );
+    assert.equal(result.selected.originalIndex, 2);
+    assert.equal(candidateSelectionDiagnostics(input, result, 180)[2].rejectionReason, null);
   });
 
   it("never selects an evidence-free explicit scenic candidate", () => {

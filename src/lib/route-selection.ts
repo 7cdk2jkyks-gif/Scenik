@@ -58,15 +58,17 @@ export type CandidateSelectionDiagnostic = {
     | "INCOHERENT_ROUTE"
     | "EVIDENCE_FREE_ROUTE"
     | "BELOW_ABSOLUTE_QUALITY_FLOOR"
-    | "BELOW_WEAK_QUALITY_GUARDRAIL"
     | "BELOW_QUALITY_GUARDRAIL"
-    | "LOWER_UTILISATION_OR_TIEBREAK"
+    | "BASELINE_NOT_SELECTED"
+    | "LOWER_TIME_FULFILMENT_BAND"
+    | "LOWER_UTILISATION"
+    | "LOWER_SCENIC_SCORE"
+    | "DETERMINISTIC_TIEBREAK"
     | null;
   selectionReason:
     | "ZERO_MINUTE_BUDGET"
     | "ONLY_ELIGIBLE_ROUTE"
-    | "TARGET_BAND_HIGHEST_SCENIC_QUALITY"
-    | "TIME_COMMITMENT_TARGET_FALLBACK"
+    | "TARGET_BAND_HIGHEST_TIME_FULFILMENT"
     | "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION"
     | "TIME_COMMITMENT_MEANINGFUL_FALLBACK"
     | "WEAK_ROUTE_BEST_BALANCE"
@@ -77,6 +79,8 @@ export type CandidateSelectionDiagnostic = {
 
 /** A deliberate time choice is considered fulfilled from 75% of the requested addition. */
 export const MIN_TARGET_UTILISATION = 0.75;
+/** Explicit time intent is meaningfully fulfilled from half of the requested addition. */
+export const MIN_MEANINGFUL_TIME_FULFILMENT = 0.5;
 /** Evidence-rich fixtures begin around 60; lower target routes are not strong enough to prefer. */
 export const MIN_ACCEPTABLE_TARGET_SCORE = 60;
 /** A verified route at this floor must outrank lower-quality time consumption. */
@@ -85,8 +89,6 @@ export const MIN_BALANCED_FALLBACK_SCORE = 50;
 export const MIN_TIME_COMMITMENT_SCORE = 40;
 /** A time-commitment fallback must materially improve on the fastest-route Scenic Score. */
 export const MIN_TIME_COMMITMENT_SCORE_IMPROVEMENT = 6;
-/** Never trade more than six Scenic Score points solely to consume the requested time. */
-export const TIME_TARGET_SCENIC_QUALITY_GUARDRAIL = 6;
 export const MIN_MEANINGFUL_UTILISATION = 0.35;
 
 export type BudgetUtilisationBand = "none" | "weak" | "acceptable" | "strong" | "near-full";
@@ -215,11 +217,6 @@ export function selectRouteCandidate<TScore>(
     (candidate) =>
       candidate.directions.durationSeconds <= ceiling && candidate.routeShapeEligible !== false,
   );
-  const finiteScoreCandidates = eligible.filter((candidate) => Number.isFinite(candidate.score));
-  const highestEligibleScore = Math.max(
-    ...finiteScoreCandidates.map((candidate) => candidate.score),
-  );
-  const qualityGuardrailScore = highestEligibleScore - TIME_TARGET_SCENIC_QUALITY_GUARDRAIL;
   const hasRequiredEvidence = (candidate: ScoredRouteCandidate<TScore>) =>
     candidate.source !== "scenik" ||
     (candidate.evidence != null &&
@@ -254,63 +251,20 @@ export function selectRouteCandidate<TScore>(
   const targetBandCandidates = safeQualityCandidates.filter(
     (candidate) => utilisation(candidate) >= MIN_TARGET_UTILISATION,
   );
-  const meaningfulFallbackCandidates = safeQualityCandidates.filter((candidate) => {
-    const value = utilisation(candidate);
-    return value >= MIN_MEANINGFUL_UTILISATION && value < MIN_TARGET_UTILISATION;
-  });
-  const timeCommitmentTargetCandidates = timeCommitmentCandidates.filter(
-    (candidate) =>
-      candidate.score < MIN_BALANCED_FALLBACK_SCORE &&
-      utilisation(candidate) >= MIN_TARGET_UTILISATION,
-  );
-  const timeCommitmentMeaningfulCandidates = timeCommitmentCandidates.filter((candidate) => {
-    const value = utilisation(candidate);
-    return (
-      candidate.score < MIN_BALANCED_FALLBACK_SCORE &&
-      value >= MIN_MEANINGFUL_UTILISATION &&
-      value < MIN_TARGET_UTILISATION
-    );
-  });
-  const balancedQualityCandidates = timeCommitmentCandidates.filter(
-    (candidate) => candidate.score >= MIN_BALANCED_FALLBACK_SCORE,
-  );
-  const balancedTargetCandidates = balancedQualityCandidates.filter(
+  const worthwhileCandidates = [
+    ...safeQualityCandidates,
+    ...timeCommitmentCandidates.filter((candidate) => !safeQualityCandidates.includes(candidate)),
+  ];
+  const strongTimeIntentCandidates = worthwhileCandidates.filter(
     (candidate) => utilisation(candidate) >= MIN_TARGET_UTILISATION,
   );
-  const balancedMeaningfulCandidates = balancedQualityCandidates.filter((candidate) => {
+  const meaningfulTimeIntentCandidates = worthwhileCandidates.filter((candidate) => {
     const value = utilisation(candidate);
-    return value >= MIN_MEANINGFUL_UTILISATION && value < MIN_TARGET_UTILISATION;
+    return value >= MIN_MEANINGFUL_TIME_FULFILMENT && value < MIN_TARGET_UTILISATION;
   });
-  const meaningfulQualityCandidates = [
-    ...meaningfulFallbackCandidates,
-    ...balancedMeaningfulCandidates.filter(
-      (candidate) => !meaningfulFallbackCandidates.includes(candidate),
-    ),
-  ];
-  const weakCandidates = safeQualityCandidates.filter((candidate) => {
-    const value = utilisation(candidate);
-    return (
-      value > 0 && value < MIN_MEANINGFUL_UTILISATION && candidate.score >= qualityGuardrailScore
-    );
-  });
-
-  const deterministicTargetSort = (
-    a: ScoredRouteCandidate<TScore>,
-    b: ScoredRouteCandidate<TScore>,
-  ) =>
-    b.score - a.score ||
-    candidateBudgetUtilisation(
-      fastestDurationSeconds,
-      b.directions.durationSeconds,
-      requestedExtraMinutes,
-    ) -
-      candidateBudgetUtilisation(
-        fastestDurationSeconds,
-        a.directions.durationSeconds,
-        requestedExtraMinutes,
-      ) ||
-    a.directions.distanceMeters - b.directions.distanceMeters ||
-    a.originalIndex - b.originalIndex;
+  const weakTimeIntentCandidates = worthwhileCandidates.filter(
+    (candidate) => utilisation(candidate) < MIN_MEANINGFUL_TIME_FULFILMENT,
+  );
 
   const deterministicFallbackSort = (
     a: ScoredRouteCandidate<TScore>,
@@ -335,47 +289,33 @@ export function selectRouteCandidate<TScore>(
     requestedExtraTimeBudgetSeconds === 0
       ? baseline
       : (() => {
-          if (targetBandCandidates.length > 0)
-            return [...targetBandCandidates].sort(deterministicTargetSort)[0];
-          if (balancedTargetCandidates.length > 0)
-            return [...balancedTargetCandidates].sort(deterministicFallbackSort)[0];
-          if (meaningfulQualityCandidates.length > 0)
-            return [...meaningfulQualityCandidates].sort(deterministicFallbackSort)[0];
-          if (timeCommitmentTargetCandidates.length > 0)
-            return [...timeCommitmentTargetCandidates].sort(deterministicFallbackSort)[0];
-          if (timeCommitmentMeaningfulCandidates.length > 0)
-            return [...timeCommitmentMeaningfulCandidates].sort(deterministicFallbackSort)[0];
-          if (weakCandidates.length > 0)
-            return [...weakCandidates].sort(deterministicFallbackSort)[0];
+          if (strongTimeIntentCandidates.length > 0)
+            return [...strongTimeIntentCandidates].sort(deterministicFallbackSort)[0];
+          if (meaningfulTimeIntentCandidates.length > 0)
+            return [...meaningfulTimeIntentCandidates].sort(deterministicFallbackSort)[0];
+          if (weakTimeIntentCandidates.length > 0)
+            return [...weakTimeIntentCandidates].sort(deterministicFallbackSort)[0];
           return baseline;
         })();
 
   const timeTargetOutcome =
     requestedExtraTimeBudgetSeconds === 0
       ? "ZERO_TARGET"
-      : targetBandCandidates.some((candidate) => candidate.originalIndex === selected.originalIndex)
+      : strongTimeIntentCandidates.includes(selected) && safeQualityCandidates.includes(selected)
         ? "TARGET_MET"
-        : [...balancedTargetCandidates, ...timeCommitmentTargetCandidates].some(
-              (candidate) => candidate.originalIndex === selected.originalIndex,
-            )
+        : strongTimeIntentCandidates.includes(selected)
           ? "TIME_COMMITMENT_TARGET_FALLBACK"
-          : meaningfulQualityCandidates.some(
-                (candidate) => candidate.originalIndex === selected.originalIndex,
-              )
+          : meaningfulTimeIntentCandidates.includes(selected) &&
+              safeQualityCandidates.includes(selected)
             ? "MEANINGFUL_FALLBACK"
-            : timeCommitmentMeaningfulCandidates.some(
-                  (candidate) => candidate.originalIndex === selected.originalIndex,
-                )
+            : meaningfulTimeIntentCandidates.includes(selected)
               ? "TIME_COMMITMENT_MEANINGFUL_FALLBACK"
-              : weakCandidates.some(
-                    (candidate) => candidate.originalIndex === selected.originalIndex,
-                  )
+              : weakTimeIntentCandidates.includes(selected)
                 ? "WEAK_ROUTE_SELECTED"
                 : "BASELINE_FALLBACK";
 
   const timeCommitmentTargetSatisfied =
-    !targetBandCandidates.includes(selected) &&
-    [...balancedTargetCandidates, ...timeCommitmentTargetCandidates].includes(selected);
+    strongTimeIntentCandidates.includes(selected) && !targetBandCandidates.includes(selected);
 
   return {
     selected,
@@ -401,11 +341,18 @@ export function candidateSelectionDiagnostics<TScore>(
     selection.fastestDurationSeconds,
     requestedExtraMinutes,
   );
-  const finiteEligibleScores = selection.eligible
-    .map((candidate) => candidate.score)
-    .filter(Number.isFinite);
-  const highestEligibleScore = Math.max(...finiteEligibleScores);
   const baseline = selection.candidates.find((item) => item.originalIndex === 0);
+  const selectedUtilisation = candidateBudgetUtilisation(
+    selection.fastestDurationSeconds,
+    selection.selected.directions.durationSeconds,
+    requestedExtraMinutes,
+  );
+  const fulfilmentBand = (utilisation: number) =>
+    utilisation >= MIN_TARGET_UTILISATION
+      ? 2
+      : utilisation >= MIN_MEANINGFUL_TIME_FULFILMENT
+        ? 1
+        : 0;
   return inputCandidates.map((candidate, index) => {
     const directions = candidate.directions;
     const invalid =
@@ -423,7 +370,6 @@ export function candidateSelectionDiagnostics<TScore>(
       !invalid && !duplicate && routeShapeEligible && directions.durationSeconds <= ceiling;
     const selected = candidate.originalIndex === selection.selected.originalIndex;
     const finiteCandidateScore = Number.isFinite(candidate.score);
-    const scoreDifference = finiteCandidateScore ? highestEligibleScore - candidate.score : NaN;
     const utilisation = candidateBudgetUtilisation(
       selection.fastestDurationSeconds,
       directions.durationSeconds,
@@ -456,10 +402,16 @@ export function candidateSelectionDiagnostics<TScore>(
       !evidenceFree;
     const belowAbsoluteQualityFloor =
       utilisation > 0 && candidate.score < MIN_ACCEPTABLE_TARGET_SCORE && !timeCommitmentEligible;
-    const belowWeakQualityGuardrail =
-      utilisation > 0 &&
-      utilisation < MIN_MEANINGFUL_UTILISATION &&
-      scoreDifference > TIME_TARGET_SCENIC_QUALITY_GUARDRAIL;
+    const lowerRankReason =
+      candidate.originalIndex === baseline?.originalIndex
+        ? "BASELINE_NOT_SELECTED"
+        : fulfilmentBand(utilisation) < fulfilmentBand(selectedUtilisation)
+          ? "LOWER_TIME_FULFILMENT_BAND"
+          : utilisation < selectedUtilisation
+            ? "LOWER_UTILISATION"
+            : finiteCandidateScore && candidate.score < selection.selected.score
+              ? "LOWER_SCENIC_SCORE"
+              : "DETERMINISTIC_TIEBREAK";
     const rejectionReason = selected
       ? null
       : invalid
@@ -474,24 +426,20 @@ export function candidateSelectionDiagnostics<TScore>(
                 ? "EVIDENCE_FREE_ROUTE"
                 : belowAbsoluteQualityFloor
                   ? "BELOW_ABSOLUTE_QUALITY_FLOOR"
-                  : belowWeakQualityGuardrail
-                    ? "BELOW_WEAK_QUALITY_GUARDRAIL"
-                    : "LOWER_UTILISATION_OR_TIEBREAK";
+                  : lowerRankReason;
     const selectionReason = !selected
       ? null
       : requestedExtraMinutes <= 0
         ? "ZERO_MINUTE_BUDGET"
-        : selection.timeTargetOutcome === "TARGET_MET"
-          ? "TARGET_BAND_HIGHEST_SCENIC_QUALITY"
-          : selection.timeTargetOutcome === "TIME_COMMITMENT_TARGET_FALLBACK"
-            ? "TIME_COMMITMENT_TARGET_FALLBACK"
-            : selection.timeTargetOutcome === "MEANINGFUL_FALLBACK"
-              ? "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION"
-              : selection.timeTargetOutcome === "TIME_COMMITMENT_MEANINGFUL_FALLBACK"
-                ? "TIME_COMMITMENT_MEANINGFUL_FALLBACK"
-                : selection.timeTargetOutcome === "WEAK_ROUTE_SELECTED"
-                  ? "WEAK_ROUTE_BEST_BALANCE"
-                  : "BASELINE_FALLBACK";
+        : selectedUtilisation >= MIN_TARGET_UTILISATION
+          ? "TARGET_BAND_HIGHEST_TIME_FULFILMENT"
+          : selection.timeTargetOutcome === "MEANINGFUL_FALLBACK"
+            ? "MEANINGFUL_FALLBACK_HIGHEST_UTILISATION"
+            : selection.timeTargetOutcome === "TIME_COMMITMENT_MEANINGFUL_FALLBACK"
+              ? "TIME_COMMITMENT_MEANINGFUL_FALLBACK"
+              : selection.timeTargetOutcome === "WEAK_ROUTE_SELECTED"
+                ? "WEAK_ROUTE_BEST_BALANCE"
+                : "BASELINE_FALLBACK";
     return {
       candidateId: candidate.candidateId ?? null,
       originalIndex: candidate.originalIndex,
