@@ -15,6 +15,7 @@ import {
   cancelMySubscription,
   getCustomerPortalUrl,
   resumeMySubscription,
+  getPaddleCheckoutBinding,
 } from "@/lib/payments.functions";
 import { getPaddleEnvironment } from "@/lib/paddle";
 import { toast } from "sonner";
@@ -64,7 +65,6 @@ function errorMessage(error: unknown, fallback: string): string {
 function PricingPage() {
   const navigate = useNavigate();
   const [userEmail, setUserEmail] = useState<string | undefined>();
-  const [userId, setUserId] = useState<string | undefined>();
   const [authed, setAuthed] = useState(false);
   const sub = useSubscription();
   const usage = useUsage();
@@ -72,6 +72,7 @@ function PricingPage() {
   const portalFn = useServerFn(getCustomerPortalUrl);
   const cancelFn = useServerFn(cancelMySubscription);
   const resumeFn = useServerFn(resumeMySubscription);
+  const checkoutBindingFn = useServerFn(getPaddleCheckoutBinding);
   const qc = useQueryClient();
   const [portalLoading, setPortalLoading] = useState(false);
   const [cancelLoading, setCancelLoading] = useState(false);
@@ -85,7 +86,6 @@ function PricingPage() {
       const u = data.user;
       const realUser = !!u && !(u as { is_anonymous?: boolean }).is_anonymous;
       setUserEmail(realUser ? (u!.email ?? undefined) : undefined);
-      setUserId(realUser ? u!.id : undefined);
       setAuthed(realUser);
     });
   }, []);
@@ -143,7 +143,7 @@ function PricingPage() {
         if (outcome.status === "cancelled") return;
         if (outcome.status === "error") {
           capture(AnalyticsEvent.PremiumCheckoutError, {
-            message: "RC_PURCHASE_UNAVAILABLE",
+            error_code: "RC_PURCHASE_UNAVAILABLE",
             billing_period: billing,
             platform: getPlatform(),
           });
@@ -169,15 +169,16 @@ function PricingPage() {
     });
 
     try {
+      const ownership = await checkoutBindingFn({ data: {} });
       await openCheckout({
         priceId,
         customerEmail: userEmail,
-        customData: userId ? { userId } : undefined,
+        customData: ownership,
         successUrl: `${getPublicOrigin()}/pricing?checkout=success`,
       });
     } catch (e: unknown) {
       capture(AnalyticsEvent.PremiumCheckoutError, {
-        message: errorMessage(e, "unknown"),
+        error_code: "CHECKOUT_OPEN_FAILED",
         billing_period: billing,
       });
       toast.error(errorMessage(e, "Checkout failed to open"));

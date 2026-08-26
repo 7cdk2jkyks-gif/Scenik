@@ -20,12 +20,12 @@ export function AnalyticsProvider() {
     // Identify the current user if a session already exists.
     supabase.auth.getUser().then(({ data }) => {
       const u = data.user;
-      if (u) identify(u.id, { email_domain: u.email?.split("@")[1] });
+      if (u) identify(u.id);
     });
 
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       if ((event === "SIGNED_IN" || event === "USER_UPDATED") && session?.user) {
-        identify(session.user.id, { email_domain: session.user.email?.split("@")[1] });
+        identify(session.user.id);
       }
       if (event === "SIGNED_OUT") reset();
     });

@@ -1,6 +1,8 @@
 import posthog from "posthog-js";
 import { POSTHOG_HOST, POSTHOG_KEY, CONSENT_STORAGE_KEY } from "./config";
 import type { AnalyticsEventName } from "./events";
+import { analyticsPathTemplate, sanitizeAnalyticsProperties } from "./privacy";
+export { analyticsPathTemplate, sanitizeAnalyticsProperties } from "./privacy";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GDPR-first PostHog wrapper.
@@ -53,8 +55,10 @@ function initPostHog() {
   posthog.init(POSTHOG_KEY, {
     api_host: POSTHOG_HOST,
     person_profiles: "identified_only",
-    capture_pageview: true,
-    capture_pageleave: true,
+    // Pageviews are emitted only through pageview(), which templates IDs and
+    // strips query/hash data before capture.
+    capture_pageview: false,
+    capture_pageleave: false,
     autocapture: false,
     disable_session_recording: true,
     respect_dnt: true,
@@ -97,24 +101,21 @@ export function bootstrapAnalytics() {
 
 /** Safe to call at any time — no-ops if PostHog is not initialised or the
  *  user has not consented. */
-export function capture(
-  event: AnalyticsEventName,
-  properties?: Record<string, unknown>,
-) {
+export function capture(event: AnalyticsEventName, properties?: Record<string, unknown>) {
   if (!isBrowser() || !initialized) return;
   if (getConsent() !== "granted") return;
   try {
-    posthog.capture(event, properties);
+    posthog.capture(event, sanitizeAnalyticsProperties(event, properties));
   } catch {
     /* never let analytics break the app */
   }
 }
 
-export function identify(userId: string, traits?: Record<string, unknown>) {
+export function identify(userId: string) {
   if (!isBrowser() || !initialized) return;
   if (getConsent() !== "granted") return;
   try {
-    posthog.identify(userId, traits);
+    posthog.identify(userId);
   } catch {
     /* ignore */
   }
@@ -133,7 +134,11 @@ export function pageview(pathname: string) {
   if (!isBrowser() || !initialized) return;
   if (getConsent() !== "granted") return;
   try {
-    posthog.capture("$pageview", { $current_url: window.location.href, pathname });
+    const template = analyticsPathTemplate(pathname);
+    posthog.capture("$pageview", {
+      $current_url: `${window.location.origin}${template}`,
+      pathname: template,
+    });
   } catch {
     /* ignore */
   }

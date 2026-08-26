@@ -1,5 +1,6 @@
 import { createFileRoute, Outlet, redirect, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect } from "react";
+import type { User } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { LogOut, Crown } from "lucide-react";
@@ -11,6 +12,7 @@ import { TermsGate } from "@/components/TermsGate";
 import { AuthenticatedBottomNavigation } from "@/components/AuthenticatedBottomNavigation";
 import { capture } from "@/lib/analytics/client";
 import { AnalyticsEvent } from "@/lib/analytics/events";
+import { clearSensitiveRouteCache, setVerifiedSensitiveCacheOwner } from "@/lib/offline-cache";
 import { isNativePlatform } from "@/lib/native";
 import {
   classifyOAuthReturnError,
@@ -52,15 +54,17 @@ export const Route = createFileRoute("/_authenticated")({
       ? await restoreBrowserOAuthSession()
       : await supabase.auth.getSession();
     const sessionOutcome = webSessionOutcome({ data: sessionData, error });
+    const sessionUser = (sessionData as { session?: { user?: User } | null }).session?.user;
     console.log("[WebAuth] /plan guard session:", sessionOutcome === "authenticated");
     if (sessionOutcome === "failed") {
       console.error("[Auth]", { classification: "AUTH_SESSION_FAILED", stage: "session_restore" });
       throw redirect({ to: "/auth", search: { oauthError: "failed" } });
     }
-    if (sessionOutcome === "authenticated" && sessionData.session?.user) {
+    if (sessionOutcome === "authenticated" && sessionUser) {
+      setVerifiedSensitiveCacheOwner(sessionUser.id);
       console.log("[Auth] /plan auth check resolved from session");
       console.log("[WebAuth] navigation completed");
-      return { user: sessionData.session.user };
+      return { user: sessionUser };
     }
     console.log("[Auth] /plan auth check redirected to /auth");
     console.log("[WebAuth] redirecting to:", "/auth");
@@ -77,6 +81,8 @@ function AuthedLayout() {
   const user = Route.useRouteContext().user as { id?: string; is_anonymous?: boolean } | undefined;
   const isGuest = user?.is_anonymous === true;
 
+  useEffect(() => setVerifiedSensitiveCacheOwner(user?.id ?? null), [user?.id]);
+
   // On native (iOS/Android), configure RevenueCat with the signed-in user id
   // so purchases and entitlements are attached to the correct account.
   useEffect(() => {
@@ -88,6 +94,7 @@ function AuthedLayout() {
     capture(AnalyticsEvent.UserSignedOut, { source: "nav_header" });
     await qc.cancelQueries();
     qc.clear();
+    clearSensitiveRouteCache();
     await supabase.auth.signOut();
     navigate({ to: "/auth", replace: true });
   }

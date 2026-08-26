@@ -42,6 +42,7 @@ import { getPaddleEnvironment } from "@/lib/paddle";
 import { BadgeGrid } from "@/components/BadgeGrid";
 import { capture, reset as resetAnalytics } from "@/lib/analytics/client";
 import { AnalyticsEvent } from "@/lib/analytics/events";
+import { clearSensitiveRouteCache } from "@/lib/offline-cache";
 import {
   loadNarrationPreferences,
   saveNarrationPreferences,
@@ -378,6 +379,7 @@ function DangerZone() {
       toast.success("Your account has been deleted.");
       await qc.cancelQueries();
       qc.clear();
+      clearSensitiveRouteCache();
       resetAnalytics();
       await supabase.auth.signOut();
       navigate({ to: "/auth", replace: true });
@@ -391,6 +393,7 @@ function DangerZone() {
       capture(AnalyticsEvent.UserSignedOut, { source: "settings" });
       await qc.cancelQueries();
       qc.clear();
+      clearSensitiveRouteCache();
       await supabase.auth.signOut();
       navigate({ to: "/auth", replace: true });
     } finally {
@@ -481,7 +484,7 @@ function SubscriptionSection() {
         await qc.invalidateQueries({ queryKey: ["rc-premium"] });
         if (state.isPremium) return { restored: true as const };
       }
-      return restoreFn({ data: { environment: getPaddleEnvironment() } });
+      return restoreFn({ data: {} });
     },
     onSuccess: (result) => {
       if (result?.restored) {

@@ -1,13 +1,14 @@
-import {
-  enforceRouteGenerationAllowance,
-  readServerRouteGenerationUsage,
-  recordServerRouteGeneration,
-} from "./route-generation-metering.server";
+import { reserveServerRouteGeneration } from "./route-generation-metering.server";
+import { enforceExpensiveOperationRateLimit } from "./expensive-operation-rate-limit.server";
 
 export type RouteGenerationOrchestrationDependencies = {
-  readUsage(verifiedUserId: string): Promise<number>;
+  rateLimit(verifiedUserId: string): Promise<void>;
+  reserve(input: {
+    verifiedUserId: string;
+    isPremium: boolean;
+    internalTester: boolean;
+  }): Promise<void>;
   generateRoute(input: { isPremium: boolean }): Promise<unknown>;
-  recordUsage(verifiedUserId: string): Promise<void>;
 };
 
 export async function executeRouteGenerationOrchestration<T>(input: {
@@ -18,18 +19,14 @@ export async function executeRouteGenerationOrchestration<T>(input: {
     generateRoute(input: { isPremium: boolean }): Promise<T>;
   };
 }): Promise<T> {
-  const [usedThisMonth, isPremium] = await Promise.all([
-    input.dependencies.readUsage(input.verifiedUserId),
-    input.readPremium(),
-  ]);
-  enforceRouteGenerationAllowance({
-    usedThisMonth,
+  const isPremium = await input.readPremium();
+  await input.dependencies.rateLimit(input.verifiedUserId);
+  await input.dependencies.reserve({
+    verifiedUserId: input.verifiedUserId,
     isPremium,
     internalTester: input.internalTester,
   });
-  const completedRoute = await input.dependencies.generateRoute({ isPremium });
-  await input.dependencies.recordUsage(input.verifiedUserId);
-  return completedRoute;
+  return input.dependencies.generateRoute({ isPremium });
 }
 
 export function executeProductionRouteGeneration<T>(input: {
@@ -41,9 +38,10 @@ export function executeProductionRouteGeneration<T>(input: {
   return executeRouteGenerationOrchestration({
     ...input,
     dependencies: {
-      readUsage: readServerRouteGenerationUsage,
+      rateLimit: (verifiedUserId) =>
+        enforceExpensiveOperationRateLimit(verifiedUserId, "route_generation"),
+      reserve: reserveServerRouteGeneration,
       generateRoute: input.generateRoute,
-      recordUsage: recordServerRouteGeneration,
     },
   });
 }

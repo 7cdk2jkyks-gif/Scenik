@@ -6,6 +6,7 @@ import {
   enforceRouteGenerationAllowance,
   readRouteGenerationUsage,
   recordRouteGeneration,
+  reserveRouteGeneration,
 } from "./route-generation-metering.server";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
@@ -139,5 +140,67 @@ describe("route generation metering", () => {
   test("contains no service-role credential or generic table capability", () => {
     expect(readRouteGenerationUsage.toString()).not.toContain("SERVICE_ROLE_KEY");
     expect(recordRouteGeneration.toString()).not.toContain("SERVICE_ROLE_KEY");
+  });
+
+  test("uses one atomic reservation result and fails closed", async () => {
+    const calls: unknown[] = [];
+    const client = {
+      rpc: async (_name: "reserve_route_generation", args: unknown) => {
+        calls.push(args);
+        return { data: true, error: null };
+      },
+    };
+    await reserveRouteGeneration({
+      client,
+      verifiedUserId: USER_A,
+      isPremium: false,
+      internalTester: false,
+    });
+    expect(calls).toHaveLength(1);
+    await expect(
+      reserveRouteGeneration({
+        client: { rpc: async () => ({ data: false, error: null }) },
+        verifiedUserId: USER_A,
+        isPremium: false,
+        internalTester: false,
+      }),
+    ).rejects.toThrow("FREE_LIMIT_REACHED:3");
+    await expect(
+      reserveRouteGeneration({
+        client: { rpc: async () => ({ data: null, error: {} }) },
+        verifiedUserId: USER_A,
+        isPremium: false,
+        internalTester: false,
+      }),
+    ).rejects.toMatchObject({ code: "ROUTE_GENERATION_METERING_RESERVATION_FAILED" });
+  });
+
+  test("allows only one concurrent reservation for the final free allowance", async () => {
+    let used = 2;
+    const client = {
+      async rpc() {
+        await Promise.resolve();
+        if (used >= FREE_ROUTE_GENERATION_LIMIT) return { data: false, error: null };
+        used += 1;
+        return { data: true, error: null };
+      },
+    };
+    const results = await Promise.allSettled([
+      reserveRouteGeneration({
+        client,
+        verifiedUserId: USER_A,
+        isPremium: false,
+        internalTester: false,
+      }),
+      reserveRouteGeneration({
+        client,
+        verifiedUserId: USER_A,
+        isPremium: false,
+        internalTester: false,
+      }),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(used).toBe(3);
   });
 });

@@ -4,7 +4,10 @@ const clientToken = import.meta.env.VITE_PAYMENTS_CLIENT_TOKEN as string | undef
 
 declare global {
   interface Window {
-    Paddle: any;
+    Paddle: {
+      Environment: { set(environment: "sandbox" | "production"): void };
+      Initialize(input: { token: string }): void;
+    };
   }
 }
 
@@ -33,6 +36,5 @@ export async function initializePaddle() {
 }
 
 export async function getPaddlePriceId(priceId: string): Promise<string> {
-  const environment = getPaddleEnvironment();
-  return resolvePaddlePrice({ data: { priceId, environment } });
+  return resolvePaddlePrice({ data: { priceId } });
 }

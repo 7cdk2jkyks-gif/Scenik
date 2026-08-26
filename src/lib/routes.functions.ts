@@ -90,23 +90,20 @@ export const planScenicRoute = createServerFn({ method: "POST" })
       verifiedUserId: context.userId,
       internalTester,
       readPremium: async () => {
-        const { data: subRows } = await context.supabase
+        const { recordsAuthorizePremium } = await import("./subscription-entitlement.server");
+        const { data: subRows, error } = await context.supabase
           .from("subscriptions")
-          .select("status,current_period_end,environment")
+          .select(
+            "user_id,provider,environment,status,product_id,entitlement_id,current_period_end",
+          )
           .eq("user_id", context.userId)
           .order("created_at", { ascending: false })
-          .limit(1);
-        const sub = subRows?.[0];
-        const nowMs = Date.now();
-        const subEndMs = sub?.current_period_end
-          ? new Date(sub.current_period_end).getTime()
-          : null;
-        return (
-          !!sub &&
-          ((["active", "trialing", "past_due"].includes(sub.status) &&
-            (!subEndMs || subEndMs > nowMs)) ||
-            (sub.status === "canceled" && !!subEndMs && subEndMs > nowMs))
-        );
+          .limit(20);
+        if (error) return false;
+        return recordsAuthorizePremium({
+          records: subRows ?? [],
+          verifiedUserId: context.userId,
+        });
       },
       generateRoute: async ({ isPremium }) => {
         if (!isPremium && data.stops.length > 0) {
@@ -2391,7 +2388,10 @@ export const deleteRoute = createServerFn({ method: "POST" })
 export const fetchSpeedLimit = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: unknown) => z.object({ lat: z.number(), lng: z.number() }).parse(input))
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const { enforceExpensiveOperationRateLimit } =
+      await import("./expensive-operation-rate-limit.server");
+    await enforceExpensiveOperationRateLimit(context.userId, "speed_limit");
     const { getSpeedLimitKmh } = await import("./ai-gateway.server");
     return { kmh: await getSpeedLimitKmh(data) };
   });
@@ -2399,7 +2399,10 @@ export const fetchSpeedLimit = createServerFn({ method: "POST" })
 export const reverseGeocode = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: unknown) => z.object({ lat: z.number(), lng: z.number() }).parse(input))
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const { enforceExpensiveOperationRateLimit } =
+      await import("./expensive-operation-rate-limit.server");
+    await enforceExpensiveOperationRateLimit(context.userId, "reverse_geocode");
     const { reverseGeocodeLatLng } = await import("./google-maps.server");
     const r = await reverseGeocodeLatLng(data.lat, data.lng);
     return { address: r.formatted, lat: r.lat, lng: r.lng };

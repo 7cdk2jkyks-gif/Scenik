@@ -15,6 +15,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { Toaster } from "@/components/ui/sonner";
 import { AnalyticsProvider } from "@/components/AnalyticsProvider";
 import { useRevenueCatBootstrap } from "@/hooks/useRevenueCat";
+import { clearSensitiveRouteCache, setVerifiedSensitiveCacheOwner } from "@/lib/offline-cache";
 
 function NotFoundComponent() {
   return (
@@ -135,6 +136,12 @@ function RootComponent() {
   useEffect(() => {
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       console.log("[WebAuth] auth state event:", event, "session:", Boolean(session));
+      if (session?.user) {
+        setVerifiedSensitiveCacheOwner(session.user.id);
+      } else if (event === "SIGNED_OUT") {
+        clearSensitiveRouteCache();
+        setVerifiedSensitiveCacheOwner(null);
+      }
       if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
       router.invalidate();
       if (event !== "SIGNED_OUT") queryClient.invalidateQueries();

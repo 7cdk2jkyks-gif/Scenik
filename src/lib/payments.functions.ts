@@ -4,20 +4,85 @@ import { z } from "zod";
 import { gatewayFetch, getPaddleClient, type PaddleEnv } from "@/lib/paddle.server";
 import { serverCapture } from "@/lib/analytics/server";
 import { AnalyticsEvent } from "@/lib/analytics/events";
+import {
+  resolveCanonicalPaddlePrice,
+  trustedPaddleEnvironment,
+} from "./paddle-price-resolver.server";
+import { executePaddleRestore, type PaddleRestoreDependencies } from "./paddle-restore.server";
+import { enforceExpensiveOperationRateLimit } from "./expensive-operation-rate-limit.server";
+import { createPaddleOwnershipBinding } from "./paddle-ownership.server";
+
+export function validateRestorePurchasesInput(data: unknown): Record<string, never> {
+  return z.object({}).strict().parse(data);
+}
+
+export async function executeRestorePurchasesBoundary(input: {
+  data: unknown;
+  verifiedUserId: string;
+  trustedEnvironment(): PaddleEnv;
+  dependencies: PaddleRestoreDependencies;
+  capture?(properties: {
+    product_id: string;
+    status: string;
+    environment: PaddleEnv;
+  }): Promise<void>;
+}): Promise<{ restored: boolean; reason?: string }> {
+  validateRestorePurchasesInput(input.data);
+  const environment = input.trustedEnvironment();
+  const result = await executePaddleRestore({
+    verifiedUserId: input.verifiedUserId,
+    environment,
+    dependencies: input.dependencies,
+  });
+  if (!result.restored) return result;
+  await input.capture?.({
+    product_id: result.persisted.product_id,
+    status: result.persisted.status,
+    environment,
+  });
+  return { restored: true };
+}
+
+export async function executePaddleCheckoutBindingBoundary(input: {
+  data: unknown;
+  verifiedUserId: string;
+  trustedEnvironment(): PaddleEnv;
+}): Promise<{ userId: string; ownershipProof: string }> {
+  z.object({}).strict().parse(input.data);
+  return createPaddleOwnershipBinding({
+    verifiedUserId: input.verifiedUserId,
+    environment: input.trustedEnvironment(),
+  });
+}
 
 export const resolvePaddlePrice = createServerFn({ method: "GET" })
-  .inputValidator((data: unknown) =>
-    z.object({ priceId: z.string(), environment: z.enum(["sandbox", "live"]) }).parse(data),
-  )
+  .inputValidator((data: unknown) => z.object({ priceId: z.string() }).strict().parse(data))
   .handler(async ({ data }) => {
-    const response = await gatewayFetch(
-      data.environment as PaddleEnv,
-      `/prices?external_id=${encodeURIComponent(data.priceId)}`,
-    );
-    const result = await response.json();
-    if (!result.data?.length) throw new Error("Price not found");
-    return result.data[0].id as string;
+    const environment = trustedPaddleEnvironment();
+    return resolveCanonicalPaddlePrice({
+      alias: data.priceId,
+      environment,
+      fetchPrice: async (alias, trustedEnvironment) => {
+        const response = await gatewayFetch(
+          trustedEnvironment,
+          `/prices?external_id=${encodeURIComponent(alias)}`,
+        );
+        if (!response.ok) throw new Error("PADDLE_PRICE_UNAVAILABLE");
+        return response.json() as Promise<unknown>;
+      },
+    });
   });
+
+export const getPaddleCheckoutBinding = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((data: unknown) => z.object({}).strict().parse(data))
+  .handler(async ({ data, context }) =>
+    executePaddleCheckoutBindingBoundary({
+      data,
+      verifiedUserId: context.userId,
+      trustedEnvironment: trustedPaddleEnvironment,
+    }),
+  );
 
 export const getMySubscription = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -25,20 +90,20 @@ export const getMySubscription = createServerFn({ method: "GET" })
     z.object({ environment: z.enum(["sandbox", "live"]) }).parse(data),
   )
   .handler(async ({ data, context }) => {
+    const { recordsAuthorizePremium } = await import("./subscription-entitlement.server");
     const { data: rows } = await context.supabase
       .from("subscriptions")
       .select("*")
       .eq("user_id", context.userId)
-      .eq("environment", data.environment)
       .order("created_at", { ascending: false })
-      .limit(1);
-    const sub = rows?.[0] ?? null;
-    if (!sub) return { subscription: null, isPremium: false };
-    const now = Date.now();
-    const end = sub.current_period_end ? new Date(sub.current_period_end).getTime() : null;
-    const isPremium =
-      (["active", "trialing", "past_due"].includes(sub.status) && (!end || end > now)) ||
-      (sub.status === "canceled" && !!end && end > now);
+      .limit(20);
+    const sub =
+      rows?.find((row) => row.provider === "paddle" && row.environment === data.environment) ??
+      null;
+    const isPremium = recordsAuthorizePremium({
+      records: rows ?? [],
+      verifiedUserId: context.userId,
+    });
     return { subscription: sub, isPremium };
   });
 
@@ -109,7 +174,6 @@ export const getCustomerPortalUrl = createServerFn({ method: "POST" })
     return session.urls.general.overview as string;
   });
 
-
 export const cancelMySubscription = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: unknown) =>
@@ -133,7 +197,6 @@ export const cancelMySubscription = createServerFn({ method: "POST" })
     });
     return { ok: true };
   });
-
 
 export const resumeMySubscription = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -159,110 +222,44 @@ export const resumeMySubscription = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-
 export const restorePurchases = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data: unknown) =>
-    z.object({ environment: z.enum(["sandbox", "live"]) }).parse(data),
-  )
-  .handler(async ({ data, context }) => {
-    const env = data.environment as PaddleEnv;
-
-    const { data: userData, error: userError } = await context.supabase.auth.getUser();
-    if (userError || !userData.user?.email) {
-      throw new Error("Could not retrieve your account email");
-    }
-    const email = userData.user.email;
-
-    const customersResponse = await gatewayFetch(
-      env,
-      `/customers?email=${encodeURIComponent(email)}&status=active`,
-    );
-    if (!customersResponse.ok) {
-      throw new Error("Could not look up customer record");
-    }
-    const customersResult = await customersResponse.json();
-    const customers = Array.isArray(customersResult.data) ? customersResult.data : [];
-    if (!customers.length) {
-      return { restored: false, reason: "no_customer" };
-    }
-
-    const statusPriority: Record<string, number> = {
-      active: 0,
-      trialing: 1,
-      past_due: 2,
-      canceled: 3,
-    };
-
-    let bestSub: any = null;
-
-    for (const customer of customers) {
-      const subsResponse = await gatewayFetch(
-        env,
-        `/subscriptions?customer_id=${encodeURIComponent(customer.id)}&per_page=50`,
-      );
-      if (!subsResponse.ok) continue;
-      const subsResult = await subsResponse.json();
-      const subs = Array.isArray(subsResult.data) ? subsResult.data : [];
-
-      for (const sub of subs) {
-        if (!bestSub) {
-          bestSub = sub;
-          continue;
-        }
-        const aPriority = statusPriority[sub.status] ?? 99;
-        const bPriority = statusPriority[bestSub.status] ?? 99;
-        if (aPriority !== bPriority) {
-          if (aPriority < bPriority) bestSub = sub;
-          continue;
-        }
-        const aEnd = sub.currentBillingPeriod?.endsAt
-          ? new Date(sub.currentBillingPeriod.endsAt).getTime()
-          : 0;
-        const bEnd = bestSub.currentBillingPeriod?.endsAt
-          ? new Date(bestSub.currentBillingPeriod.endsAt).getTime()
-          : 0;
-        if (aEnd > bEnd) bestSub = sub;
-      }
-    }
-
-    if (!bestSub) {
-      return { restored: false, reason: "no_subscription" };
-    }
-
-    const item = bestSub.items?.[0];
-    const priceId = item?.price?.importMeta?.externalId;
-    const productId = item?.product?.importMeta?.externalId;
-    if (!priceId || !productId) {
-      return { restored: false, reason: "missing_product_info" };
-    }
-
-    const { error: upsertError } = await context.supabase.from("subscriptions").upsert(
-      {
-        user_id: context.userId,
-        paddle_subscription_id: bestSub.id,
-        paddle_customer_id: bestSub.customerId,
-        product_id: productId,
-        price_id: priceId,
-        status: bestSub.status,
-        current_period_start: bestSub.currentBillingPeriod?.startsAt,
-        current_period_end: bestSub.currentBillingPeriod?.endsAt,
-        cancel_at_period_end: bestSub.scheduledChange?.action === "cancel",
-        environment: env,
-        updated_at: new Date().toISOString(),
+  .inputValidator(validateRestorePurchasesInput)
+  .handler(async ({ data, context }) =>
+    executeRestorePurchasesBoundary({
+      data,
+      verifiedUserId: context.userId,
+      trustedEnvironment: trustedPaddleEnvironment,
+      dependencies: {
+        rateLimit: (userId) => enforceExpensiveOperationRateLimit(userId, "paddle_restore"),
+        getVerifiedEmail: async () => {
+          const { data, error } = await context.supabase.auth.getUser();
+          return error ? null : (data.user?.email ?? null);
+        },
+        findCustomers: async (email, env, limit) => {
+          const response = await gatewayFetch(
+            env,
+            `/customers?email=${encodeURIComponent(email)}&status=active&per_page=${limit}`,
+          );
+          if (!response.ok) throw new Error("PADDLE_RESTORE_UNAVAILABLE");
+          return response.json() as Promise<unknown>;
+        },
+        findSubscriptions: async (customerId, env, limit) => {
+          const response = await gatewayFetch(
+            env,
+            `/subscriptions?customer_id=${encodeURIComponent(customerId)}&per_page=${limit}`,
+          );
+          if (!response.ok) throw new Error("PADDLE_RESTORE_UNAVAILABLE");
+          return response.json() as Promise<unknown>;
+        },
+        upsert: async (row) => {
+          const { error } = await context.supabase
+            .from("subscriptions")
+            .upsert(row, { onConflict: "paddle_subscription_id" });
+          if (error) throw new Error("PADDLE_RESTORE_UNAVAILABLE");
+        },
       },
-      { onConflict: "paddle_subscription_id" },
-    );
-
-    if (upsertError) throw new Error(upsertError.message);
-
-    await serverCapture(AnalyticsEvent.PremiumSubscriptionRestored, context.userId, {
-      paddle_subscription_id: bestSub.id,
-      product_id: productId,
-      price_id: priceId,
-      status: bestSub.status,
-      environment: env,
-    });
-
-    return { restored: true };
-  });
+      capture: (properties) =>
+        serverCapture(AnalyticsEvent.PremiumSubscriptionRestored, context.userId, properties),
+    }),
+  );

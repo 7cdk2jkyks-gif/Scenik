@@ -5,7 +5,19 @@ export const FREE_ROUTE_GENERATION_LIMIT = 3;
 
 export type MeteringFailureCode =
   | "ROUTE_GENERATION_METERING_READ_FAILED"
-  | "ROUTE_GENERATION_METERING_INSERT_FAILED";
+  | "ROUTE_GENERATION_METERING_INSERT_FAILED"
+  | "ROUTE_GENERATION_METERING_RESERVATION_FAILED";
+
+type ReservationClient = {
+  rpc(
+    name: "reserve_route_generation",
+    args: {
+      p_user_id: string;
+      p_limit: number;
+      p_exempt: boolean;
+    },
+  ): PromiseLike<{ data: boolean | null; error: unknown }>;
+};
 
 type MeteringClient = {
   from(table: "route_generations"): {
@@ -114,4 +126,42 @@ export async function readServerRouteGenerationUsage(verifiedUserId: string): Pr
 export async function recordServerRouteGeneration(verifiedUserId: string): Promise<void> {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   return recordRouteGeneration({ client: supabaseAdmin, verifiedUserId });
+}
+
+export async function reserveRouteGeneration(input: {
+  client: ReservationClient;
+  verifiedUserId: string;
+  isPremium: boolean;
+  internalTester: boolean;
+}): Promise<void> {
+  const userId = requireVerifiedUserId(input.verifiedUserId);
+  try {
+    const { data, error } = await input.client.rpc("reserve_route_generation", {
+      p_user_id: userId,
+      p_limit: FREE_ROUTE_GENERATION_LIMIT,
+      p_exempt: input.isPremium || input.internalTester,
+    });
+    if (error)
+      throw new RouteGenerationMeteringError("ROUTE_GENERATION_METERING_RESERVATION_FAILED");
+    if (data !== true) throw new Error(`FREE_LIMIT_REACHED:${FREE_ROUTE_GENERATION_LIMIT}`);
+  } catch (error) {
+    if (
+      error instanceof RouteGenerationMeteringError ||
+      (error instanceof Error && error.message.startsWith("FREE_LIMIT_REACHED:"))
+    )
+      throw error;
+    throw new RouteGenerationMeteringError("ROUTE_GENERATION_METERING_RESERVATION_FAILED");
+  }
+}
+
+export async function reserveServerRouteGeneration(input: {
+  verifiedUserId: string;
+  isPremium: boolean;
+  internalTester: boolean;
+}): Promise<void> {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  await reserveRouteGeneration({
+    client: supabaseAdmin as unknown as ReservationClient,
+    ...input,
+  });
 }

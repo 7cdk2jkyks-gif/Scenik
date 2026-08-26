@@ -1,27 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { RouteGenerationMeteringError } from "./route-generation-metering.server";
 import { executeRouteGenerationOrchestration } from "./route-generation-orchestration.server";
 
-const GUEST = "11111111-1111-4111-8111-111111111111";
-const REGISTERED = "22222222-2222-4222-8222-222222222222";
+const USER_A = "11111111-1111-4111-8111-111111111111";
+const USER_B = "22222222-2222-4222-8222-222222222222";
 
 function scenario(input?: {
-  used?: number;
   premium?: boolean;
   internalTester?: boolean;
-  readFailure?: boolean;
-  insertFailure?: boolean;
+  reserve?: boolean;
+  limiter?: boolean;
 }) {
   const calls: string[] = [];
-  const route = {
-    title: "Completed route",
-    directions: { encodedPolyline: "private-route-geometry" },
-    providerResponse: "private-provider-response",
-  };
   return {
     calls,
-    route,
-    execute: (verifiedUserId: string) =>
+    execute: (verifiedUserId = USER_A) =>
       executeRouteGenerationOrchestration({
         verifiedUserId,
         internalTester: input?.internalTester ?? false,
@@ -30,105 +22,54 @@ function scenario(input?: {
           return input?.premium ?? false;
         },
         dependencies: {
-          readUsage: async (userId) => {
-            calls.push(`read:${userId}`);
-            if (input?.readFailure) {
-              throw new RouteGenerationMeteringError("ROUTE_GENERATION_METERING_READ_FAILED");
-            }
-            return input?.used ?? 0;
+          rateLimit: async (userId) => {
+            calls.push(`limit:${userId}`);
+            if (input?.limiter === false)
+              throw new Error("EXPENSIVE_OPERATION_RATE_LIMIT_UNAVAILABLE");
+          },
+          reserve: async ({ verifiedUserId: userId }) => {
+            calls.push(`reserve:${userId}`);
+            if (input?.reserve === false) throw new Error("FREE_LIMIT_REACHED:3");
           },
           generateRoute: async () => {
             calls.push("provider");
-            return route;
-          },
-          recordUsage: async (userId) => {
-            calls.push(`insert:${userId}`);
-            if (input?.insertFailure) {
-              throw new RouteGenerationMeteringError("ROUTE_GENERATION_METERING_INSERT_FAILED");
-            }
+            return { ok: true };
           },
         },
       }),
   };
 }
 
-describe("executable route-generation metering orchestration", () => {
-  test("passes guest and registered verified identities unchanged", async () => {
-    for (const verifiedUserId of [GUEST, REGISTERED]) {
-      const run = scenario();
-      expect(await run.execute(verifiedUserId)).toBe(run.route);
-      expect(run.calls).toEqual([
-        `read:${verifiedUserId}`,
-        "premium",
-        "provider",
-        `insert:${verifiedUserId}`,
-      ]);
-    }
-  });
-
-  test("ignores top-level and nested request-supplied identity fields", async () => {
+describe("atomic route-generation orchestration", () => {
+  test("rate limits and reserves verified identity before provider work", async () => {
     const run = scenario();
-    const attacker = "99999999-9999-4999-8999-999999999999";
-    const result = await executeRouteGenerationOrchestration({
-      verifiedUserId: GUEST,
-      internalTester: false,
-      user_id: attacker,
-      request: { user_id: attacker },
-      readPremium: async () => false,
-      dependencies: {
-        readUsage: async (userId) => {
-          run.calls.push(`read:${userId}`);
-          return 0;
-        },
-        generateRoute: async () => run.route,
-        recordUsage: async (userId) => {
-          run.calls.push(`insert:${userId}`);
-        },
-      },
-    } as Parameters<typeof executeRouteGenerationOrchestration<typeof run.route>>[0] & {
-      user_id: string;
-      request: { user_id: string };
-    });
-    expect(result).toBe(run.route);
-    expect(run.calls).toEqual([`read:${GUEST}`, `insert:${GUEST}`]);
-    expect(run.calls.join(" ")).not.toContain(attacker);
+    await run.execute();
+    expect(run.calls).toEqual(["premium", `limit:${USER_A}`, `reserve:${USER_A}`, "provider"]);
   });
 
-  test("prevents provider work after read failure or allowance exhaustion", async () => {
-    const readFailure = scenario({ readFailure: true });
-    await expect(readFailure.execute(GUEST)).rejects.toMatchObject({
-      code: "ROUTE_GENERATION_METERING_READ_FAILED",
-    });
-    expect(readFailure.calls).toEqual([`read:${GUEST}`, "premium"]);
-
-    const exhausted = scenario({ used: 3 });
-    await expect(exhausted.execute(GUEST)).rejects.toThrow("FREE_LIMIT_REACHED:3");
-    expect(exhausted.calls).toEqual([`read:${GUEST}`, "premium"]);
-  });
-
-  test("withholds the actual completed response when final insertion fails", async () => {
-    const run = scenario({ insertFailure: true });
-    let response: unknown;
-    try {
-      response = await run.execute(GUEST);
-    } catch (error) {
-      expect(error).toEqual(
-        new RouteGenerationMeteringError("ROUTE_GENERATION_METERING_INSERT_FAILED"),
-      );
-      expect(JSON.stringify(error)).not.toContain("private-route-geometry");
-      expect(JSON.stringify(error)).not.toContain("private-provider-response");
-      expect(JSON.stringify(error)).not.toContain("database");
+  test("failed reservation or limiter starts zero provider work", async () => {
+    for (const run of [scenario({ reserve: false }), scenario({ limiter: false })]) {
+      await expect(run.execute()).rejects.toBeTruthy();
+      expect(run.calls).not.toContain("provider");
     }
-    expect(response).toBeUndefined();
-    expect(run.calls).toEqual([`read:${GUEST}`, "premium", "provider", `insert:${GUEST}`]);
   });
 
-  test("preserves premium and internal-tester allowance bypasses", async () => {
-    for (const config of [{ premium: true }, { internalTester: true }]) {
-      const run = scenario({ used: 99, ...config });
-      expect(await run.execute(REGISTERED)).toBe(run.route);
-      expect(run.calls).toContain("provider");
-      expect(run.calls.at(-1)).toBe(`insert:${REGISTERED}`);
+  test("direct invocation cannot substitute identity or bypass reservation", async () => {
+    const run = scenario();
+    await run.execute(USER_B);
+    expect(run.calls).toContain(`reserve:${USER_B}`);
+    expect(run.calls.join(" ")).not.toContain(USER_A);
+  });
+
+  test("successful reservation starts one generation for premium and free users", async () => {
+    for (const run of [
+      scenario(),
+      scenario({ premium: true }),
+      scenario({ internalTester: true }),
+    ]) {
+      await run.execute();
+      expect(run.calls.filter((call) => call === "provider")).toHaveLength(1);
+      expect(run.calls.filter((call) => call.startsWith("reserve:"))).toHaveLength(1);
     }
   });
 });

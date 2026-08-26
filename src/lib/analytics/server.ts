@@ -7,6 +7,7 @@
 
 import { POSTHOG_HOST, POSTHOG_KEY } from "./config";
 import type { AnalyticsEventName } from "./events";
+import { sanitizeAnalyticsProperties } from "./privacy";
 
 export async function serverCapture(
   event: AnalyticsEventName,
@@ -22,7 +23,7 @@ export async function serverCapture(
         api_key: POSTHOG_KEY,
         event,
         distinct_id: distinctId,
-        properties: { $lib: "scenik-server", ...properties },
+        properties: { $lib: "scenik-server", ...sanitizeAnalyticsProperties(event, properties) },
         timestamp: new Date().toISOString(),
       }),
     });

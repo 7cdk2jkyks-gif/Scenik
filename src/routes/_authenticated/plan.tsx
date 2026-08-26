@@ -10,7 +10,6 @@ import {
   reverseGeocode,
   recommendThemesFn,
 } from "@/lib/routes.functions";
-import { reverseGeocodeInBrowser } from "@/lib/google-maps-loader";
 import { SCENIK_MOODS, SCENIK_THEMES } from "@/lib/journey-preferences";
 import {
   saveSearch,
@@ -106,6 +105,7 @@ import {
 import { Checkbox } from "@/components/ui/checkbox";
 import { formatDistance, formatSpeed, useUnits } from "@/lib/units";
 import { capture } from "@/lib/analytics/client";
+import { classifyRouteGenerationError } from "@/lib/analytics/error-classifier";
 import { AnalyticsEvent } from "@/lib/analytics/events";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { saveLastPlan, loadLastPlan } from "@/lib/offline-cache";
@@ -1006,8 +1006,10 @@ export function PlanPage() {
       console.info("[Location] form updated");
 
       try {
-        const address = await reverseGeocodeInBrowser(coords.latitude, coords.longitude);
-        setStart(address);
+        const geocoded = await reverseGeocodeFn({
+          data: { lat: coords.latitude, lng: coords.longitude },
+        });
+        setStart(geocoded.address);
         setStartLocationMessage(null);
         console.info("[Location] form updated");
         toast.success("Using your current location");
@@ -1367,8 +1369,7 @@ export function PlanPage() {
       publishFailure({
         publishAnalytics: () =>
           capture(AnalyticsEvent.RouteGenerationFailed, {
-            error_code: e.message.split(":")[0] || "UNKNOWN",
-            message: e.message,
+            error_code: classifyRouteGenerationError(e),
           }),
         publishError: () => setPlanError(friendlyError(e.message)),
         publishToast: () => toast.error("Route request failed."),
