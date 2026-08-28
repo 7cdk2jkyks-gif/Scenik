@@ -245,6 +245,7 @@ beforeAll(() => {
 
   mock.module("@tanstack/react-router", () => ({
     createFileRoute: () => (config: unknown) => config,
+    getRouteApi: () => ({ useRouteContext: () => ({ cacheOwnerActivated: true }) }),
     RouterProvider: () => null,
     useNavigate: () => () => undefined,
     Link: ({ children }: { children?: ReactNode }) => createElement(Fragment, null, children),

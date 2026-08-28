@@ -29,8 +29,30 @@ describe("temporary native runtime-validation containment", () => {
     const diagnosticLiterals = [...swift.matchAll(/debugEvent\("([^"]+)"\)/g)].map(
       (match) => match[1],
     );
+    const typescriptDiagnostics = [
+      bridge,
+      await readFile("src/lib/offline-cache.ts", "utf8"),
+      await readFile("src/lib/authenticated-route-entry.ts", "utf8"),
+      await readFile("src/routes/_authenticated/route.tsx", "utf8"),
+    ];
+    const typescriptLiterals = typescriptDiagnostics.flatMap((source) =>
+      [...source.matchAll(/nativeStorageDebug\("([^"]+)"\)/g)].map((match) => match[1]),
+    );
     expect(diagnosticLiterals.length).toBeGreaterThan(0);
-    expect(diagnosticLiterals.join(" ")).not.toMatch(
+    for (const event of [
+      "plan_cta_path_entered",
+      "authenticated_guard_started",
+      "session_missing",
+      "session_present",
+      "owner_activation_started",
+      "owner_activation_succeeded",
+      "owner_activation_timed_out",
+      "owner_activation_failed",
+      "authenticated_guard_completed",
+    ]) {
+      expect(typescriptDiagnostics.join("\n")).toContain(event);
+    }
+    expect([...diagnosticLiterals, ...typescriptLiterals].join(" ")).not.toMatch(
       /\b(?:uuid|address|coordinates?|polyline|instructions?|payload|token|ciphertext|place_id|provider_id)\b/i,
     );
   });

@@ -1,4 +1,4 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, getRouteApi, useNavigate } from "@tanstack/react-router";
 import { useState, useRef, useEffect, useMemo } from "react";
 import { ChevronDown, Lock } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -171,6 +171,8 @@ import {
   type LocalSpeechBoundary,
   type NavigationSpeechEndReason,
 } from "@/lib/local-speech";
+
+const authenticatedRouteApi = getRouteApi("/_authenticated");
 
 type Rating = "excellent" | "average" | "poor";
 const MISSING_OPTIONS = [
@@ -596,6 +598,7 @@ function scoreBarClass(percentage: number) {
 }
 
 export function PlanPage() {
+  const { cacheOwnerActivated } = authenticatedRouteApi.useRouteContext();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const units = useUnits();
@@ -852,9 +855,7 @@ export function PlanPage() {
   useEffect(() => {
     const decision = hydrationGateRef.current!.decide({
       ownerId: cacheOwnerId,
-      // The authenticated parent guard awaits setVerifiedSensitiveCacheOwner
-      // before this child route can render.
-      ownerActivated: Boolean(cacheOwnerId),
+      ownerActivated: Boolean(cacheOwnerId) && cacheOwnerActivated,
       entitlement: !subscription.isEntitlementResolved
         ? "unresolved"
         : isPremium
@@ -875,7 +876,7 @@ export function PlanPage() {
         });
       }
     });
-  }, [cacheOwnerId, isPremium, result, subscription.isEntitlementResolved]);
+  }, [cacheOwnerActivated, cacheOwnerId, isPremium, result, subscription.isEntitlementResolved]);
 
   // Persist route data (metadata, polyline, turn-by-turn steps, explanation)
   // whenever it changes. Premium-only. We never cache Google Maps tiles or imagery.

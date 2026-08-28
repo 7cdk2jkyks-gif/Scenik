@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import {
   clearSensitiveRouteCache,
+  isVerifiedSensitiveCacheOwner,
   loadLastPlan,
   loadSavedRoutes,
   saveLastPlan,
@@ -9,6 +10,9 @@ import {
   setVerifiedSensitiveCacheOwner,
 } from "./offline-cache";
 import {
+  NATIVE_OWNER_ACTIVATION_TIMEOUT_MS,
+  activateNativeJourneyOwner,
+  setNativeOwnerActivationTimeoutSignalForTests,
   setProtectedJourneyStorageForTests,
   type NativeJourneySlot,
 } from "./native-journey-storage";
@@ -37,11 +41,22 @@ function protectedStorage() {
   let failWrites = false;
   let corruptReads = false;
   let activeOwner: string | null = null;
+  let activationMode: "resolve" | "reject" | "stall" | "delay_resolution" = "resolve";
+  let releaseDelayedActivation: (() => void) | null = null;
+  let signalDelayedActivationStarted: (() => void) | null = null;
+  let delayedActivation = Promise.resolve();
+  let delayedActivationStarted = Promise.resolve();
   const plugin: SecurePlugin = {
     async setActiveOwner({ owner }) {
       calls.push(`setActiveOwner:${owner}`);
+      if (activationMode === "reject") throw new Error("bounded");
+      if (activationMode === "stall") await new Promise<void>(() => undefined);
       if (activeOwner && activeOwner !== owner) values.clear();
       activeOwner = owner;
+      if (activationMode === "delay_resolution") {
+        signalDelayedActivationStarted?.();
+        await delayedActivation;
+      }
     },
     async clearActiveOwner() {
       calls.push("clearActiveOwner");
@@ -77,6 +92,20 @@ function protectedStorage() {
     corrupt: () => {
       corruptReads = true;
     },
+    activationMode: (mode: "resolve" | "reject" | "stall" | "delay_resolution") => {
+      activationMode = mode;
+      if (mode === "delay_resolution") {
+        delayedActivation = new Promise<void>((resolve) => {
+          releaseDelayedActivation = resolve;
+        });
+        delayedActivationStarted = new Promise<void>((resolve) => {
+          signalDelayedActivationStarted = resolve;
+        });
+      }
+    },
+    activeOwner: () => activeOwner,
+    waitForDelayedActivationStart: () => delayedActivationStarted,
+    releaseDelayedActivation: () => releaseDelayedActivation?.(),
   };
 }
 
@@ -165,6 +194,7 @@ describe("protected sensitive route cache", () => {
 
   afterEach(async () => {
     await clearSensitiveRouteCache();
+    setNativeOwnerActivationTimeoutSignalForTests(undefined);
     setProtectedJourneyStorageForTests(undefined);
     if (originalWindow === undefined) delete (globalThis as { window?: Window }).window;
     else Object.assign(globalThis, { window: originalWindow });
@@ -407,7 +437,97 @@ describe("protected sensitive route cache", () => {
     await saveLastPlan(validPlan({ title: "B" }));
     await setVerifiedSensitiveCacheOwner(null);
     expect(await loadLastPlan()).toBeNull();
-    expect(secure.calls.filter((call) => call === "clearActiveOwner").length).toBe(2);
+    expect(secure.calls.filter((call) => call === "clearActiveOwner").length).toBe(1);
+  });
+
+  test("native activation is bounded and classifies immediate success, rejection and timeout", async () => {
+    const secure = protectedStorage();
+    expect(await activateNativeJourneyOwner(secure.plugin, A)).toBe("activated");
+    secure.activationMode("reject");
+    expect(await activateNativeJourneyOwner(secure.plugin, A)).toBe("failed");
+    secure.activationMode("stall");
+    expect(
+      await activateNativeJourneyOwner(secure.plugin, A, {
+        timeoutSignal: Promise.resolve(),
+      }),
+    ).toBe("timed_out");
+  });
+
+  test("native timeout keeps cache inactive with no plaintext fallback", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    secure.activationMode("stall");
+    setProtectedJourneyStorageForTests(secure.plugin);
+    setNativeOwnerActivationTimeoutSignalForTests(Promise.resolve());
+
+    expect(await setVerifiedSensitiveCacheOwner(A)).toBe("timed_out");
+    expect(isVerifiedSensitiveCacheOwner(A)).toBe(false);
+    await saveLastPlan(validPlan());
+    expect(await loadLastPlan()).toBeNull();
+    expect(secure.calls).not.toContain("set:last-plan");
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
+  test("a native success callback released after timeout stays inactive and B recovers", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    secure.activationMode("delay_resolution");
+    setProtectedJourneyStorageForTests(secure.plugin);
+    expect(NATIVE_OWNER_ACTIVATION_TIMEOUT_MS).toBe(1_500);
+
+    let fireTimeout!: () => void;
+    setNativeOwnerActivationTimeoutSignalForTests(
+      new Promise<void>((resolve) => {
+        fireTimeout = resolve;
+      }),
+    );
+    const activation = setVerifiedSensitiveCacheOwner(A);
+    await secure.waitForDelayedActivationStart();
+    expect(secure.activeOwner()).toBe(A);
+
+    fireTimeout();
+    expect(await activation).toBe("timed_out");
+    expect(isVerifiedSensitiveCacheOwner(A)).toBe(false);
+    expect(secure.calls).toContain("clearActiveOwner");
+    expect(secure.activeOwner()).toBeNull();
+
+    secure.releaseDelayedActivation();
+    await Promise.resolve();
+    expect(isVerifiedSensitiveCacheOwner(A)).toBe(false);
+    expect(secure.activeOwner()).toBeNull();
+    await saveLastPlan(validPlan({ title: "A" }));
+    expect(await loadLastPlan()).toBeNull();
+
+    setNativeOwnerActivationTimeoutSignalForTests(undefined);
+    secure.activationMode("resolve");
+    expect(await setVerifiedSensitiveCacheOwner(B)).toBe("activated");
+    expect(isVerifiedSensitiveCacheOwner(B)).toBe(true);
+    expect(secure.activeOwner()).toBe(B);
+    expect(await loadLastPlan()).toBeNull();
+    await saveLastPlan(validPlan({ title: "B" }));
+    expect((await loadLastPlan<{ title: string }>())?.result.title).toBe("B");
+  });
+
+  test("failed A-to-B activation clears A and a later successful activation recovers", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    expect(await setVerifiedSensitiveCacheOwner(A)).toBe("activated");
+    await saveLastPlan(validPlan({ title: "A" }));
+
+    secure.activationMode("reject");
+    expect(await setVerifiedSensitiveCacheOwner(B)).toBe("failed");
+    expect(isVerifiedSensitiveCacheOwner(A)).toBe(false);
+    expect(isVerifiedSensitiveCacheOwner(B)).toBe(false);
+    expect(await loadLastPlan()).toBeNull();
+    expect(secure.values.size).toBe(0);
+
+    secure.activationMode("resolve");
+    expect(await setVerifiedSensitiveCacheOwner(B)).toBe("activated");
+    expect(isVerifiedSensitiveCacheOwner(B)).toBe(true);
+    await saveLastPlan(validPlan({ title: "B" }));
+    expect((await loadLastPlan<{ title: string }>())?.result.title).toBe("B");
   });
 
   test("verified legacy plaintext migrates once and is deleted", async () => {

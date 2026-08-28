@@ -4,8 +4,10 @@
 
 import { isNativePlatform } from "./native";
 import {
+  activateNativeJourneyOwner,
   nativeStorageDebug,
   protectedJourneyStorage,
+  type NativeOwnerActivationResult,
   type NativeJourneySlot,
 } from "./native-journey-storage";
 import { z } from "zod";
@@ -141,8 +143,17 @@ function scopedKey(key: string): string | null {
   return verifiedOwnerId ? `${key}:${verifiedOwnerId}` : null;
 }
 
+export type SensitiveCacheOwnerResult = NativeOwnerActivationResult | "inactive";
+
+export function isVerifiedSensitiveCacheOwner(userId: string | null): boolean {
+  const candidate = typeof userId === "string" ? userId.trim().toLowerCase() : "";
+  return UUID_PATTERN.test(candidate) && verifiedOwnerId === candidate;
+}
+
 /** Called only with the user id from a verified Supabase session. */
-export async function setVerifiedSensitiveCacheOwner(userId: string | null): Promise<void> {
+export async function setVerifiedSensitiveCacheOwner(
+  userId: string | null,
+): Promise<SensitiveCacheOwnerResult> {
   const candidate = typeof userId === "string" ? userId.trim().toLowerCase() : "";
   const next = UUID_PATTERN.test(candidate) ? candidate : null;
   const previous = verifiedOwnerId;
@@ -158,31 +169,37 @@ export async function setVerifiedSensitiveCacheOwner(userId: string | null): Pro
         );
       }
     }
-    if (next) nativeStorageDebug("owner_activation_started");
     const plugin = await protectedJourneyStorage();
-    if (previous && previous !== next && plugin) await plugin.clearActiveOwner();
     verifiedOwnerId = null;
     if (next && plugin) {
-      try {
-        await plugin.setActiveOwner({ owner: next });
+      nativeStorageDebug("owner_activation_started");
+      const activation = await activateNativeJourneyOwner(plugin, next);
+      if (activation === "activated") {
         verifiedOwnerId = next;
         nativeStorageDebug("owner_activation_succeeded");
-      } catch {
-        nativeStorageDebug("owner_activation_failed:native_error");
-        return;
+        await migrateLegacyNativeCache(next).catch(() => clearLegacyPlaintext());
+        return "activated";
       }
+      nativeStorageDebug(
+        activation === "timed_out" ? "owner_activation_timed_out" : "owner_activation_failed",
+      );
+      clearLegacyPlaintext();
+      return activation;
     } else if (next) {
       nativeStorageDebug("owner_activation_failed:plugin_unavailable");
+      nativeStorageDebug("owner_activation_failed");
+      clearLegacyPlaintext();
+      return "failed";
     }
-    if (next) await migrateLegacyNativeCache(next);
-    else clearLegacyPlaintext();
-    return;
+    if (previous && plugin) void plugin.clearActiveOwner().catch(() => undefined);
+    clearLegacyPlaintext();
+    return "inactive";
   }
 
   const s = safeWebStorage();
   if (!s) {
     verifiedOwnerId = next;
-    return;
+    return next ? "activated" : "inactive";
   }
   try {
     const storedOwner = s.getItem(CACHE_OWNER_KEY);
@@ -190,8 +207,10 @@ export async function setVerifiedSensitiveCacheOwner(userId: string | null): Pro
     verifiedOwnerId = next;
     if (next) s.setItem(CACHE_OWNER_KEY, next);
     else s.removeItem(CACHE_OWNER_KEY);
+    return next ? "activated" : "inactive";
   } catch {
     verifiedOwnerId = null;
+    return "failed";
   }
 }
 

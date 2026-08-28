@@ -14,6 +14,8 @@ import { capture } from "@/lib/analytics/client";
 import { AnalyticsEvent } from "@/lib/analytics/events";
 import { clearSensitiveRouteCache, setVerifiedSensitiveCacheOwner } from "@/lib/offline-cache";
 import { isNativePlatform } from "@/lib/native";
+import { prepareAuthenticatedRouteEntry } from "@/lib/authenticated-route-entry";
+import { nativeStorageDebug } from "@/lib/native-journey-storage";
 import {
   classifyOAuthReturnError,
   restoreWebOAuthSession,
@@ -39,6 +41,8 @@ async function restoreBrowserOAuthSession() {
 export const Route = createFileRoute("/_authenticated")({
   ssr: false,
   beforeLoad: async () => {
+    nativeStorageDebug("plan_cta_path_entered");
+    nativeStorageDebug("authenticated_guard_started");
     console.log("[WebAuth] /plan guard started");
     const oauthError =
       typeof window === "undefined" ? null : classifyOAuthReturnError(window.location.search);
@@ -56,15 +60,22 @@ export const Route = createFileRoute("/_authenticated")({
     const sessionOutcome = webSessionOutcome({ data: sessionData, error });
     const sessionUser = (sessionData as { session?: { user?: User } | null }).session?.user;
     console.log("[WebAuth] /plan guard session:", sessionOutcome === "authenticated");
-    if (sessionOutcome === "failed") {
+    const entry = await prepareAuthenticatedRouteEntry({
+      sessionOutcome,
+      userId: sessionUser?.id ?? null,
+      activateOwner: setVerifiedSensitiveCacheOwner,
+    });
+    if (entry.kind === "session_failed") {
       console.error("[Auth]", { classification: "AUTH_SESSION_FAILED", stage: "session_restore" });
       throw redirect({ to: "/auth", search: { oauthError: "failed" } });
     }
-    if (sessionOutcome === "authenticated" && sessionUser) {
-      await setVerifiedSensitiveCacheOwner(sessionUser.id);
+    if (entry.kind === "authenticated" && sessionUser) {
       console.log("[Auth] /plan auth check resolved from session");
       console.log("[WebAuth] navigation completed");
-      return { user: sessionUser };
+      return {
+        user: sessionUser,
+        cacheOwnerActivated: entry.ownerActivation === "activated",
+      };
     }
     console.log("[Auth] /plan auth check redirected to /auth");
     console.log("[WebAuth] redirecting to:", "/auth");
@@ -80,10 +91,6 @@ function AuthedLayout() {
   const isPremium = sub.data?.isPremium ?? false;
   const user = Route.useRouteContext().user as { id?: string; is_anonymous?: boolean } | undefined;
   const isGuest = user?.is_anonymous === true;
-
-  useEffect(() => {
-    void setVerifiedSensitiveCacheOwner(user?.id ?? null);
-  }, [user?.id]);
 
   // On native (iOS/Android), configure RevenueCat with the signed-in user id
   // so purchases and entitlements are attached to the correct account.
