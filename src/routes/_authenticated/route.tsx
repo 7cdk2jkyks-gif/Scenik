@@ -61,7 +61,7 @@ export const Route = createFileRoute("/_authenticated")({
       throw redirect({ to: "/auth", search: { oauthError: "failed" } });
     }
     if (sessionOutcome === "authenticated" && sessionUser) {
-      setVerifiedSensitiveCacheOwner(sessionUser.id);
+      await setVerifiedSensitiveCacheOwner(sessionUser.id);
       console.log("[Auth] /plan auth check resolved from session");
       console.log("[WebAuth] navigation completed");
       return { user: sessionUser };
@@ -81,7 +81,9 @@ function AuthedLayout() {
   const user = Route.useRouteContext().user as { id?: string; is_anonymous?: boolean } | undefined;
   const isGuest = user?.is_anonymous === true;
 
-  useEffect(() => setVerifiedSensitiveCacheOwner(user?.id ?? null), [user?.id]);
+  useEffect(() => {
+    void setVerifiedSensitiveCacheOwner(user?.id ?? null);
+  }, [user?.id]);
 
   // On native (iOS/Android), configure RevenueCat with the signed-in user id
   // so purchases and entitlements are attached to the correct account.
@@ -94,7 +96,7 @@ function AuthedLayout() {
     capture(AnalyticsEvent.UserSignedOut, { source: "nav_header" });
     await qc.cancelQueries();
     qc.clear();
-    clearSensitiveRouteCache();
+    await clearSensitiveRouteCache();
     await supabase.auth.signOut();
     navigate({ to: "/auth", replace: true });
   }

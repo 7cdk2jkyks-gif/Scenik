@@ -3,10 +3,15 @@ import { readFile } from "node:fs/promises";
 import {
   clearSensitiveRouteCache,
   loadLastPlan,
+  loadSavedRoutes,
   saveLastPlan,
   saveSavedRoutes,
   setVerifiedSensitiveCacheOwner,
 } from "./offline-cache";
+import {
+  setProtectedJourneyStorageForTests,
+  type NativeJourneySlot,
+} from "./native-journey-storage";
 
 function storage(): Storage {
   const values = new Map<string, string>();
@@ -20,73 +25,603 @@ function storage(): Storage {
     removeItem: (key) => {
       values.delete(key);
     },
-    setItem: (key, value) => {
-      values.set(key, value);
+    setItem: (key, value) => values.set(key, value),
+  };
+}
+
+type SecurePlugin = NonNullable<Parameters<typeof setProtectedJourneyStorageForTests>[0]>;
+
+function protectedStorage() {
+  const values = new Map<NativeJourneySlot, string>();
+  const calls: string[] = [];
+  let failWrites = false;
+  let corruptReads = false;
+  let activeOwner: string | null = null;
+  const plugin: SecurePlugin = {
+    async setActiveOwner({ owner }) {
+      calls.push(`setActiveOwner:${owner}`);
+      if (activeOwner && activeOwner !== owner) values.clear();
+      activeOwner = owner;
+    },
+    async clearActiveOwner() {
+      calls.push("clearActiveOwner");
+      values.clear();
+      activeOwner = null;
+    },
+    async set({ slot, value }) {
+      calls.push(`set:${slot}`);
+      if (!activeOwner) throw new Error("bounded");
+      if (failWrites) throw new Error("bounded");
+      values.set(slot, value);
+    },
+    async get({ slot }) {
+      calls.push(`get:${slot}`);
+      if (!activeOwner) throw new Error("bounded");
+      if (corruptReads) throw new Error("bounded");
+      return { value: values.get(slot) ?? null };
+    },
+    async remove({ slot }) {
+      calls.push(`remove:${slot}`);
+      if (!activeOwner) throw new Error("bounded");
+      values.delete(slot);
+    },
+  };
+  return {
+    plugin,
+    values,
+    calls,
+    setRaw: (slot: NativeJourneySlot, value: string) => values.set(slot, value),
+    fail: () => {
+      failWrites = true;
+    },
+    corrupt: () => {
+      corruptReads = true;
     },
   };
 }
+
+function validPlan(overrides: Record<string, unknown> = {}) {
+  return {
+    title: "Woodland Escape",
+    narrative: "A scenic journey.",
+    scenic_score: 70,
+    highlights: [],
+    journeyTimeline: [],
+    narrationEvents: [],
+    waypoints: [],
+    start: { address: "Start", lat: 51, lng: -1 },
+    end: { address: "End", lat: 52, lng: -2 },
+    mood: "Calm",
+    theme: "Forest",
+    extra_minutes: 20,
+    fastestRouteDurationSeconds: 3_600,
+    selectedRouteDurationSeconds: 4_200,
+    measuredExtraTimeSeconds: 600,
+    requestedExtraTimeBudgetSeconds: 1_200,
+    selectedWinner: "scenik",
+    selectedWaypointReason: null,
+    timeBudgetApplied: true,
+    fullAllowanceSearchCompleted: true,
+    timeTargetOutcome: "TARGET_MET",
+    alternativesUnavailableReason: null,
+    directions: {
+      encodedPolyline: "geometry",
+      distance: "60 miles",
+      duration: "1 hr 10 min",
+      distanceMeters: 96_000,
+      durationSeconds: 4_200,
+      steps: [
+        {
+          instruction: "Continue",
+          distance: "1 mile",
+          duration: "2 min",
+          distanceMeters: 1_609,
+          durationSeconds: 120,
+        },
+      ],
+    },
+    ...overrides,
+  };
+}
+
+function validSavedRoute(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "route-id",
+    title: "Woodland",
+    mood: "Calm",
+    theme: "Forest",
+    extra_minutes: 20,
+    start_address: "Start",
+    end_address: "End",
+    scenic_score: 70,
+    narrative: "Summary",
+    is_public: false,
+    ...overrides,
+  };
+}
+
+const webLastPlanKey = (owner: string) => `scenik:offline:last-plan:v1:${owner}`;
+const webSavedRoutesKey = (owner: string) => `scenik:offline:saved-routes:v1:${owner}`;
 
 const originalWindow = globalThis.window;
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 
-describe("sensitive route cache", () => {
-  beforeEach(() => {
-    Object.assign(globalThis, {
-      window: {
-        sessionStorage: storage(),
-        localStorage: storage(),
-        Capacitor: { isNativePlatform: () => false },
+function setPlatform(platform: "web" | "ios" | "android") {
+  Object.assign(globalThis, {
+    window: {
+      sessionStorage: storage(),
+      localStorage: storage(),
+      Capacitor: {
+        isNativePlatform: () => platform !== "web",
+        getPlatform: () => platform,
       },
-    });
+    },
   });
-  afterEach(() => {
-    clearSensitiveRouteCache();
+}
+
+describe("protected sensitive route cache", () => {
+  beforeEach(() => setPlatform("web"));
+
+  afterEach(async () => {
+    await clearSensitiveRouteCache();
+    setProtectedJourneyStorageForTests(undefined);
     if (originalWindow === undefined) delete (globalThis as { window?: Window }).window;
     else Object.assign(globalThis, { window: originalWindow });
   });
 
-  test("owner can read its sanitized web session cache", () => {
-    setVerifiedSensitiveCacheOwner(A);
-    saveLastPlan({ polyline: "private", providerResponse: "raw" });
-    saveSavedRoutes([{ address: "private" }]);
-    expect(loadLastPlan()).not.toBeNull();
-    expect(JSON.stringify(loadLastPlan())).not.toContain("providerResponse");
+  test("web remains account-bound and session-scoped", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan({ providerResponse: "raw", user_id: A }));
+    await saveSavedRoutes([validSavedRoute({ start_lat: 51, placeId: "private" })]);
+    expect((await loadLastPlan<{ title: string }>())?.result.title).toBe("Woodland Escape");
+    expect((await loadSavedRoutes<Array<{ title: string }>>())?.[0]?.title).toBe("Woodland");
+    expect(window.sessionStorage.getItem(webLastPlanKey(A))).toContain('"version":1');
+    expect(window.sessionStorage.getItem(webSavedRoutesKey(A))).toContain('"version":1');
+    expect(window.sessionStorage.getItem(webLastPlanKey(A))).not.toMatch(
+      /providerResponse|user_id/,
+    );
+    expect(window.sessionStorage.getItem(webSavedRoutesKey(A))).not.toMatch(/start_lat|placeId/);
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBeGreaterThan(0);
+  });
+
+  test("web round-trips a Production-shaped Google winner in its versioned owner scope", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(
+      validPlan({
+        selectedWinner: "google",
+        providerResponse: { raw: true },
+        diagnostics: { private: true },
+        user_id: A,
+      }),
+    );
+    const raw = window.sessionStorage.getItem(webLastPlanKey(A)) ?? "";
+    expect(raw).toContain('"version":1');
+    expect(raw).toContain('"selectedWinner":"google"');
+    expect(raw).not.toMatch(/providerResponse|diagnostics|user_id/);
+    const cached = await loadLastPlan<ReturnType<typeof validPlan>>();
+    expect(cached?.result.selectedWinner).toBe("google");
+    expect(cached?.result.directions.encodedPolyline).toBe("geometry");
+    expect(cached?.result.directions.steps[0]?.instruction).toBe("Continue");
     expect(window.localStorage.length).toBe(0);
   });
 
-  test("SIGNED_OUT semantics and later user cannot read the prior cache", () => {
-    setVerifiedSensitiveCacheOwner(A);
-    saveLastPlan({ owner: "A" });
-    setVerifiedSensitiveCacheOwner(null);
-    expect(loadLastPlan()).toBeNull();
-    setVerifiedSensitiveCacheOwner(B);
-    expect(loadLastPlan()).toBeNull();
+  test("web rejects malformed, unsupported, invalid and excessive protected payloads", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    const invalidPayloads = [
+      "not-json",
+      JSON.stringify({ version: 2, data: validPlan(), savedAt: 1 }),
+      JSON.stringify({ version: 1, data: validPlan(), savedAt: "invalid" }),
+      JSON.stringify({ version: 1, data: { ...validPlan(), start: { lat: 999 } }, savedAt: 1 }),
+      JSON.stringify({
+        version: 1,
+        data: { ...validPlan(), scenic_score: Number.NaN },
+        savedAt: 1,
+      }),
+      JSON.stringify({
+        version: 1,
+        data: { ...validPlan(), highlights: Array.from({ length: 71 }, () => "excess") },
+        savedAt: 1,
+      }),
+      JSON.stringify({
+        version: 1,
+        data: { ...validPlan(), title: "x".repeat(501) },
+        savedAt: 1,
+      }),
+    ];
+    for (const payload of invalidPayloads) {
+      window.sessionStorage.setItem(webLastPlanKey(A), payload);
+      expect(await loadLastPlan()).toBeNull();
+      expect(window.sessionStorage.getItem(webLastPlanKey(A))).toBeNull();
+    }
   });
 
-  test("direct account switch clears prior data before the new owner is active", () => {
-    setVerifiedSensitiveCacheOwner(A);
-    saveLastPlan({ owner: "A" });
-    setVerifiedSensitiveCacheOwner(B);
-    expect(loadLastPlan()).toBeNull();
+  test("web strips hostile nested fields through the shared allowlist", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(
+      validPlan({
+        providerResponse: { raw: true },
+        diagnostics: { private: true },
+        correlationId: "private",
+        user_id: A,
+        placeId: "private",
+        arbitrary: { nested: { secret: true } },
+      }),
+    );
+    const raw = window.sessionStorage.getItem(webLastPlanKey(A)) ?? "";
+    expect(raw).not.toMatch(
+      /providerResponse|diagnostics|correlationId|user_id|placeId|arbitrary|secret/,
+    );
+    expect(JSON.stringify(await loadLastPlan())).not.toMatch(
+      /providerResponse|diagnostics|correlationId|user_id|placeId|arbitrary|secret/,
+    );
   });
 
-  test("explicit exit removes scoped and legacy keys from both stores", () => {
-    setVerifiedSensitiveCacheOwner(A);
-    saveLastPlan({ owner: "A" });
-    window.sessionStorage.setItem("scenik:offline:last-plan:v1", "legacy");
-    window.localStorage.setItem("scenik:offline:saved-routes:v1", "legacy");
-    clearSensitiveRouteCache();
+  test("current unversioned web wrappers migrate once and invalid wrappers are discarded", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    window.sessionStorage.setItem(
+      webLastPlanKey(A),
+      JSON.stringify({
+        result: validPlan({ selectedWinner: "google", providerResponse: "strip" }),
+        savedAt: 1,
+      }),
+    );
+    expect((await loadLastPlan<{ selectedWinner: string }>())?.result.selectedWinner).toBe(
+      "google",
+    );
+    const migrated = window.sessionStorage.getItem(webLastPlanKey(A)) ?? "";
+    expect(migrated).toContain('"version":1');
+    expect(migrated).not.toContain("providerResponse");
+    expect((await loadLastPlan<{ selectedWinner: string }>())?.result.selectedWinner).toBe(
+      "google",
+    );
+
+    window.sessionStorage.setItem(
+      webSavedRoutesKey(A),
+      JSON.stringify({ list: [validSavedRoute({ user_id: A })], savedAt: 2 }),
+    );
+    expect((await loadSavedRoutes<Array<{ title: string }>>())?.[0]?.title).toBe("Woodland");
+    expect(window.sessionStorage.getItem(webSavedRoutesKey(A))).toContain('"version":1');
+    expect(window.sessionStorage.getItem(webSavedRoutesKey(A))).not.toContain("user_id");
+
+    window.sessionStorage.setItem(
+      webLastPlanKey(A),
+      JSON.stringify({ result: { directions: { encodedPolyline: "incomplete" } }, savedAt: 1 }),
+    );
+    expect(await loadLastPlan()).toBeNull();
+    expect(window.sessionStorage.getItem(webLastPlanKey(A))).toBeNull();
+
+    window.sessionStorage.setItem(
+      webLastPlanKey(A),
+      JSON.stringify({ result: validPlan(), savedAt: 1, unexpected: true }),
+    );
+    expect(await loadLastPlan()).toBeNull();
+    expect(window.sessionStorage.getItem(webLastPlanKey(A))).toBeNull();
+  });
+
+  test("web owner mismatch, logout and A-to-B switch cannot expose prior cache", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan({ title: "A" }));
+    window.sessionStorage.setItem("scenik:offline:owner:v1", B);
+    expect(await loadLastPlan()).toBeNull();
+
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan({ title: "A" }));
+    await setVerifiedSensitiveCacheOwner(B);
+    expect(await loadLastPlan()).toBeNull();
+    await setVerifiedSensitiveCacheOwner(null);
     expect(window.sessionStorage.length).toBe(0);
     expect(window.localStorage.length).toBe(0);
   });
 
-  test("Production auth and account-deletion paths use central cleanup", async () => {
+  test("native writes and restores only through protected storage", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan());
+    expect(secure.calls).toContain("set:last-plan");
+    expect(window.localStorage.length).toBe(0);
+    await setVerifiedSensitiveCacheOwner(A); // restored verified session after an app restart
+    expect((await loadLastPlan<{ directions: object }>())?.result.directions).toBeTruthy();
+  });
+
+  test("the Production persistence promise settles only after the native write", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    let releaseWrite!: () => void;
+    const writeReleased = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const originalSet = secure.plugin.set;
+    secure.plugin.set = async (options) => {
+      await writeReleased;
+      await originalSet(options);
+    };
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    let settled = false;
+    const persistence = saveLastPlan(validPlan()).then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBeFalse();
+    releaseWrite();
+    await persistence;
+    expect(settled).toBeTrue();
+    expect(secure.calls).toContain("set:last-plan");
+  });
+
+  test("native round-trips a sanitized Production-shaped Google winner", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(
+      validPlan({
+        selectedWinner: "google",
+        providerResponse: { raw: true },
+        routeGenerationDiagnostics: { private: true },
+        user_id: A,
+      }),
+    );
+    const payload = secure.values.get("last-plan") ?? "";
+    expect(payload).toContain('"version":1');
+    expect(payload).toContain('"selectedWinner":"google"');
+    expect(payload).not.toMatch(/providerResponse|routeGenerationDiagnostics|user_id/);
+    const cached = await loadLastPlan<ReturnType<typeof validPlan>>();
+    expect(cached?.result.selectedWinner).toBe("google");
+    expect(cached?.result.start.address).toBe("Start");
+    expect(cached?.result.end.address).toBe("End");
+    expect(cached?.result.directions.steps[0]?.instruction).toBe("Continue");
+  });
+
+  test("winner allowlist matches Production sources and rejects arbitrary values", async () => {
+    const production = await readFile("src/lib/routes.functions.ts", "utf8");
+    expect(production).toContain('source: "fastest" | "google" | "scenik"');
+    for (const platform of ["web", "ios"] as const) {
+      for (const selectedWinner of ["apple", "unknown", ""]) {
+        setPlatform(platform);
+        const secure = protectedStorage();
+        if (platform === "ios") setProtectedJourneyStorageForTests(secure.plugin);
+        await setVerifiedSensitiveCacheOwner(A);
+        await saveLastPlan(validPlan({ selectedWinner }));
+        expect(await loadLastPlan()).toBeNull();
+        expect(window.sessionStorage.getItem(webLastPlanKey(A))).toBeNull();
+        expect(secure.values.size).toBe(0);
+        await clearSensitiveRouteCache();
+        setProtectedJourneyStorageForTests(undefined);
+      }
+    }
+  });
+
+  test("native account switch and SIGNED_OUT cannot expose the prior route", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan({ title: "A" }));
+    await setVerifiedSensitiveCacheOwner(B);
+    expect(await loadLastPlan()).toBeNull();
+    await saveLastPlan(validPlan({ title: "B" }));
+    await setVerifiedSensitiveCacheOwner(null);
+    expect(await loadLastPlan()).toBeNull();
+    expect(secure.calls.filter((call) => call === "clearActiveOwner").length).toBe(2);
+  });
+
+  test("verified legacy plaintext migrates once and is deleted", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    const legacy = JSON.stringify({
+      result: validPlan({ providerResponse: { secret: true }, user_id: A }),
+      savedAt: 1,
+    });
+    window.localStorage.setItem("scenik:offline:owner:v1", A);
+    window.localStorage.setItem(`scenik:offline:last-plan:v1:${A}`, legacy);
+    await setVerifiedSensitiveCacheOwner(A);
+    expect(
+      (await loadLastPlan<{ directions: { encodedPolyline: string } }>())?.result.directions
+        .encodedPolyline,
+    ).toBe("geometry");
+    expect(window.localStorage.length).toBe(0);
+    const writes = secure.calls.filter((call) => call === "set:last-plan").length;
+    await setVerifiedSensitiveCacheOwner(A);
+    expect(secure.calls.filter((call) => call === "set:last-plan").length).toBe(writes);
+  });
+
+  test("legacy plaintext with unverifiable ownership is discarded", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    window.localStorage.setItem("scenik:offline:owner:v1", B);
+    window.localStorage.setItem(`scenik:offline:last-plan:v1:${A}`, "private");
+    await setVerifiedSensitiveCacheOwner(A);
+    expect(await loadLastPlan()).toBeNull();
+    expect(window.localStorage.length).toBe(0);
+    expect(secure.calls).not.toContain("set:last-plan");
+  });
+
+  test("protected-storage failure never falls back to plaintext", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    secure.fail();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan({ polyline: "must-not-be-plaintext" });
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+    expect(await loadLastPlan()).toBeNull();
+  });
+
+  test("corrupt protected payload is discarded safely", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan());
+    secure.corrupt();
+    expect(await loadLastPlan()).toBeNull();
+    expect(secure.calls).toContain("remove:last-plan");
+  });
+
+  test("successful account-deletion cleanup removes protected native data", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan());
+    await saveSavedRoutes([]);
+    await clearSensitiveRouteCache();
+    expect(secure.values.size).toBe(0);
+    expect(secure.calls).toContain("clearActiveOwner");
+  });
+
+  test("protected payload strips provider, diagnostic, scoring and Place identifiers", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(
+      validPlan({
+        providerResponse: { secret: true },
+        routeGenerationDiagnostics: { private: true },
+        scoreBreakdown: { internal: true },
+        placeId: "provider-place",
+      }),
+    );
+    const payload = [...secure.values.values()][0];
+    expect(payload).toContain("geometry");
+    expect(payload).not.toMatch(/providerResponse|Diagnostics|scoreBreakdown|provider-place/);
+  });
+
+  test("versioned native payload rejects malformed, unsupported and invalid schemas", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    for (const payload of [
+      "not-json",
+      JSON.stringify({ version: 2, data: validPlan(), savedAt: 1 }),
+      JSON.stringify({ version: 1, data: { ...validPlan(), start: { lat: 999 } }, savedAt: 1 }),
+    ]) {
+      secure.setRaw("last-plan", payload);
+      expect(await loadLastPlan()).toBeNull();
+    }
+  });
+
+  test("hostile legacy payload is sanitized and invalid legacy payload is not adopted", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    window.localStorage.setItem("scenik:offline:owner:v1", A);
+    window.localStorage.setItem(
+      `scenik:offline:last-plan:v1:${A}`,
+      JSON.stringify({
+        result: validPlan({
+          providerResponse: { raw: true },
+          diagnostics: { private: true },
+          user_id: A,
+          nested: { placeId: "secret" },
+        }),
+        savedAt: 1,
+      }),
+    );
+    await setVerifiedSensitiveCacheOwner(A);
+    expect([...secure.values.values()][0]).not.toMatch(
+      /providerResponse|diagnostics|user_id|placeId/,
+    );
+    await clearSensitiveRouteCache();
+
+    window.localStorage.setItem("scenik:offline:owner:v1", A);
+    window.localStorage.setItem(
+      `scenik:offline:last-plan:v1:${A}`,
+      JSON.stringify({ result: { directions: { encodedPolyline: "incomplete" } }, savedAt: 1 }),
+    );
+    await setVerifiedSensitiveCacheOwner(A);
+    expect(await loadLastPlan()).toBeNull();
+  });
+
+  test("native operations expose no per-operation owner and no owner fails closed", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await saveLastPlan(validPlan());
+    expect(secure.calls).toEqual([]);
+    expect(secure.plugin.set({ slot: "last-plan", value: "bounded" })).rejects.toThrow();
+    const source = await readFile("src/lib/native-journey-storage.ts", "utf8");
+    expect(source).toContain("setActiveOwner(options: { owner: string })");
+    expect(source).not.toMatch(/(?:set|get|remove)\(options: \{ owner:/);
+  });
+
+  test("Android protected persistence is deliberately unsupported and fails closed", async () => {
+    setPlatform("android");
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveLastPlan(validPlan());
+    expect(await loadLastPlan()).toBeNull();
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
+  test("saved-route cache retains only fields rendered by the offline list", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    setProtectedJourneyStorageForTests(secure.plugin);
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveSavedRoutes([
+      {
+        id: "route-id",
+        title: "Woodland",
+        mood: "Calm",
+        theme: "Forest",
+        extra_minutes: 20,
+        start_address: "Start",
+        end_address: "End",
+        scenic_score: 70,
+        narrative: "Summary",
+        is_public: false,
+        user_id: A,
+        start_lat: 1,
+        start_lng: 2,
+        end_lat: 3,
+        end_lng: 4,
+        waypoints: [{ placeId: "provider" }],
+        highlights: ["unused"],
+      },
+    ]);
+    const payload = [...secure.values.values()][0];
+    expect(JSON.parse(payload).version).toBe(1);
+    expect(payload).toContain("Woodland");
+    expect(payload).not.toMatch(/user_id|start_lat|start_lng|end_lat|end_lng|waypoints|highlights/);
+    expect((await loadSavedRoutes<Array<{ title: string }>>())?.[0]?.title).toBe("Woodland");
+  });
+
+  test("Production sign-out and account deletion await central cleanup", async () => {
     const root = await readFile("src/routes/__root.tsx", "utf8");
+    const route = await readFile("src/routes/_authenticated/route.tsx", "utf8");
     const settings = await readFile("src/routes/_authenticated/settings.tsx", "utf8");
     expect(root).toContain('event === "SIGNED_OUT"');
-    expect(root).toContain("clearSensitiveRouteCache()");
-    expect(root).toContain("setVerifiedSensitiveCacheOwner(session.user.id)");
-    expect(settings.match(/clearSensitiveRouteCache\(\)/g)?.length).toBe(2);
+    expect(root).toContain("clearSensitiveRouteCache().then");
+    expect(route).toContain("await clearSensitiveRouteCache()");
+    expect(settings.match(/await clearSensitiveRouteCache\(\)/g)?.length).toBe(2);
+  });
+
+  test("native implementation uses Keychain-held random key and encrypted protected files", async () => {
+    const swift = await readFile("ios/App/App/AppDelegate.swift", "utf8");
+    expect(swift).toContain("SecRandomCopyBytes");
+    expect(swift).toContain("SecItemDelete(keyIdentity");
+    expect(swift).toContain("kSecAttrAccessibleWhenUnlockedThisDeviceOnly");
+    expect(swift).toContain("AES.GCM.seal");
+    expect(swift).toContain("completeFileProtection");
+    expect(swift).toContain("maximumEncryptedFileBytes");
+    expect(swift).toContain("private let maximumPlaintextBytes = 5_000_000");
+    expect(swift).toContain("private let maximumEncryptedFileBytes = 5_000_128");
+    expect(swift.indexOf("attributesOfItem")).toBeLessThan(swift.indexOf("Data(contentsOf:"));
+    expect(swift).toContain("plaintext.count <= maximumPlaintextBytes");
+    expect(swift).toContain("AES.GCM.SealedBox(combined: encrypted)");
+    expect(swift).toContain("isExcludedFromBackup = true");
+    expect(swift).not.toMatch(/console|print\(|NSLog|os_log/);
+    expect(swift).not.toMatch(/call\.reject\([^"].*error/);
   });
 });

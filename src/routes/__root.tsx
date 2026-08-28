@@ -137,10 +137,9 @@ function RootComponent() {
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       console.log("[WebAuth] auth state event:", event, "session:", Boolean(session));
       if (session?.user) {
-        setVerifiedSensitiveCacheOwner(session.user.id);
+        void setVerifiedSensitiveCacheOwner(session.user.id);
       } else if (event === "SIGNED_OUT") {
-        clearSensitiveRouteCache();
-        setVerifiedSensitiveCacheOwner(null);
+        void clearSensitiveRouteCache().then(() => setVerifiedSensitiveCacheOwner(null));
       }
       if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
       router.invalidate();

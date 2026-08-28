@@ -109,6 +109,7 @@ import { classifyRouteGenerationError } from "@/lib/analytics/error-classifier";
 import { AnalyticsEvent } from "@/lib/analytics/events";
 import { useOnlineStatus } from "@/hooks/useOnlineStatus";
 import { saveLastPlan, loadLastPlan } from "@/lib/offline-cache";
+import { LastPlanHydrationGate } from "@/lib/last-plan-hydration";
 import {
   journeyAllowancePresentation,
   journeyCtaLabel,
@@ -816,7 +817,8 @@ export function PlanPage() {
   }, []);
 
   const online = useOnlineStatus();
-  const { data: subData } = useSubscription();
+  const subscription = useSubscription();
+  const subData = subscription.data;
   const isPremium = !!subData?.isPremium;
   const effectiveNarrationMode =
     narrationPreferences.mode === "full" && !isPremium ? "highlights" : narrationPreferences.mode;
@@ -844,30 +846,41 @@ export function PlanPage() {
 
   // Hydrate from offline cache on first mount so navigation keeps working
   // after a reload with no connection. Premium-only.
-  const hydratedRef = useRef(false);
+  const hydrationGateRef = useRef<LastPlanHydrationGate | null>(null);
+  if (!hydrationGateRef.current) hydrationGateRef.current = new LastPlanHydrationGate();
+  const cacheOwnerId = userId;
   useEffect(() => {
-    if (hydratedRef.current) return;
-    hydratedRef.current = true;
-    if (!isPremium) return;
+    const decision = hydrationGateRef.current!.decide({
+      ownerId: cacheOwnerId,
+      // The authenticated parent guard awaits setVerifiedSensitiveCacheOwner
+      // before this child route can render.
+      ownerActivated: Boolean(cacheOwnerId),
+      entitlement: !subscription.isEntitlementResolved
+        ? "unresolved"
+        : isPremium
+          ? "premium"
+          : "free",
+    });
+    if (decision !== "hydrate") return;
     if (result) return;
-    const cached = loadLastPlan<PlanResult>();
-    if (!cached?.result) return;
-    setResult(cached.result);
-    const cachedRoute = selectedRoutePresentation(cached.result);
-    if (cachedRoute && cached.result.directions) {
-      setRouteSummary({
-        distance: cachedRoute.distance,
-        duration: cachedRoute.duration,
-        steps: cached.result.directions.steps,
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPremium]);
+    void loadLastPlan<PlanResult>().then((cached) => {
+      if (!cached?.result) return;
+      setResult(cached.result);
+      const cachedRoute = selectedRoutePresentation(cached.result);
+      if (cachedRoute && cached.result.directions) {
+        setRouteSummary({
+          distance: cachedRoute.distance,
+          duration: cachedRoute.duration,
+          steps: cached.result.directions.steps,
+        });
+      }
+    });
+  }, [cacheOwnerId, isPremium, result, subscription.isEntitlementResolved]);
 
   // Persist route data (metadata, polyline, turn-by-turn steps, explanation)
   // whenever it changes. Premium-only. We never cache Google Maps tiles or imagery.
   useEffect(() => {
-    if (isPremium && result) saveLastPlan(result);
+    if (isPremium && result) void saveLastPlan(result);
   }, [result, isPremium]);
 
   // Auto-prefill "Starting from" only when location permission was already granted.

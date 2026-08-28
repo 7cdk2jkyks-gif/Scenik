@@ -7,6 +7,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "build:dev": "vite build --mode development",
+    "ios:debug:worktree": "cap run ios --no-sync --live-reload --port 3000 --configuration Debug",
     "preview": "vite preview",
     "lint": "eslint .",
     "format": "prettier --write ."

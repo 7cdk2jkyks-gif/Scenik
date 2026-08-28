@@ -23,16 +23,22 @@ export function useSubscription() {
   const paddlePremium = paddle.data?.isPremium ?? false;
   const rcPremium = isNativePlatform() ? !!rc.data?.isPremium : false;
   const isPremium = paddlePremium || rcPremium;
+  // RevenueCat supplies initial Free-shaped data while its authoritative native
+  // request is still running. Callers that gate Premium-only persistence must
+  // distinguish that unresolved state from a resolved Free entitlement.
+  const isEntitlementResolved =
+    isPremium || (!paddle.isPending && (!isNativePlatform() || !rc.isFetching));
 
   return {
     ...paddle,
     data: paddle.data
       ? { ...paddle.data, isPremium }
       : rcPremium
-      ? { subscription: null, isPremium: true }
-      : paddle.data,
+        ? { subscription: null, isPremium: true }
+        : paddle.data,
     rc: rc.data,
     isNative: isNativePlatform(),
+    isEntitlementResolved,
   };
 }
 

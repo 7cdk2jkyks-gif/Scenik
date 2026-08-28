@@ -379,7 +379,7 @@ function DangerZone() {
       toast.success("Your account has been deleted.");
       await qc.cancelQueries();
       qc.clear();
-      clearSensitiveRouteCache();
+      await clearSensitiveRouteCache();
       resetAnalytics();
       await supabase.auth.signOut();
       navigate({ to: "/auth", replace: true });
@@ -393,7 +393,7 @@ function DangerZone() {
       capture(AnalyticsEvent.UserSignedOut, { source: "settings" });
       await qc.cancelQueries();
       qc.clear();
-      clearSensitiveRouteCache();
+      await clearSensitiveRouteCache();
       await supabase.auth.signOut();
       navigate({ to: "/auth", replace: true });
     } finally {

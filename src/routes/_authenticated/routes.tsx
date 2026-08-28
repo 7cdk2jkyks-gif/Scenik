@@ -70,16 +70,22 @@ function RoutesPage() {
     queryKey: ["routes"],
     queryFn: () => listFn(),
     // Offline hydration is Premium-only.
-    initialData: () => (isPremium ? (loadSavedRoutes<SavedRoute[]>() ?? undefined) : undefined),
     retry: online ? 3 : false,
     networkMode: isPremium ? "offlineFirst" : "online",
   });
 
-  // Persist the latest list to localStorage so the routes page stays useful
+  // Persist the latest list to the platform cache so the routes page stays useful
   // when the device is offline. Premium-only. Route metadata only — no map tiles.
   useEffect(() => {
-    if (isPremium && data) saveSavedRoutes(data);
+    if (isPremium && data) void saveSavedRoutes(data);
   }, [data, isPremium]);
+
+  useEffect(() => {
+    if (!isPremium) return;
+    void loadSavedRoutes<SavedRoute[]>().then((cached) => {
+      if (cached && !qc.getQueryData<SavedRoute[]>(["routes"])) qc.setQueryData(["routes"], cached);
+    });
+  }, [isPremium, qc]);
 
   const del = useMutation({
     mutationFn: (id: string) => deleteFn({ data: { id } }),
