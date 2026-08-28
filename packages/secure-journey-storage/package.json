@@ -1,0 +1,10 @@
+{
+  "name": "@scenik/secure-journey-storage",
+  "version": "1.0.0",
+  "private": true,
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  }
+}

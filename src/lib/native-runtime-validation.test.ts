@@ -19,7 +19,10 @@ describe("temporary native runtime-validation containment", () => {
 
   test("temporary diagnostics are local categorical events with a Release-inert gate", async () => {
     const bridge = await readFile("src/lib/native-journey-storage.ts", "utf8");
-    const swift = await readFile("ios/App/App/AppDelegate.swift", "utf8");
+    const swift = await readFile(
+      "packages/secure-journey-storage/ios/Sources/SecureJourneyStoragePlugin/SecureJourneyStoragePlugin.swift",
+      "utf8",
+    );
     expect(bridge).toContain("import.meta.env.DEV && isNativePlatform()");
     expect(bridge).toContain("[TEMP_NATIVE_STORAGE] ${event}");
     expect(swift).toContain("TEMPORARY FOR NATIVE STORAGE VALIDATION");
@@ -55,5 +58,33 @@ describe("temporary native runtime-validation containment", () => {
     expect([...diagnosticLiterals, ...typescriptLiterals].join(" ")).not.toMatch(
       /\b(?:uuid|address|coordinates?|polyline|instructions?|payload|token|ciphertext|place_id|provider_id)\b/i,
     );
+  });
+
+  test("stock bridge discovers secure storage through Capacitor package registration", async () => {
+    const storyboard = await readFile("ios/App/App/Base.lproj/Main.storyboard", "utf8");
+    const appDelegate = await readFile("ios/App/App/AppDelegate.swift", "utf8");
+    const generatedConfig = JSON.parse(
+      await readFile("ios/App/App/capacitor.config.json", "utf8"),
+    ) as { packageClassList: string[] };
+    const appPackage = await readFile("ios/App/CapApp-SPM/Package.swift", "utf8");
+    const pluginPackage = await readFile("packages/secure-journey-storage/Package.swift", "utf8");
+    const pluginSource = await readFile(
+      "packages/secure-journey-storage/ios/Sources/SecureJourneyStoragePlugin/SecureJourneyStoragePlugin.swift",
+      "utf8",
+    );
+
+    expect(storyboard).toContain('customClass="CAPBridgeViewController" customModule="Capacitor"');
+    expect(storyboard).not.toContain("ScenikBridgeViewController");
+    expect(appDelegate).not.toMatch(/ScenikBridgeViewController|registerPluginInstance/);
+    expect(generatedConfig.packageClassList).toContain("SecureJourneyStoragePlugin");
+    expect(
+      generatedConfig.packageClassList.filter((plugin) => plugin === "SecureJourneyStoragePlugin"),
+    ).toHaveLength(1);
+    expect(appPackage).toContain(
+      '.product(name: "ScenikSecureJourneyStorage", package: "ScenikSecureJourneyStorage")',
+    );
+    expect(pluginPackage).toContain('name: "ScenikSecureJourneyStorage"');
+    expect(pluginSource).toContain("@objc(SecureJourneyStoragePlugin)");
+    expect(pluginSource).toContain('public let jsName = "SecureJourneyStorage"');
   });
 });

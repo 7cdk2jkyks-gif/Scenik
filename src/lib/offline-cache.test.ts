@@ -728,7 +728,10 @@ describe("protected sensitive route cache", () => {
   });
 
   test("native implementation uses Keychain-held random key and encrypted protected files", async () => {
-    const swift = await readFile("ios/App/App/AppDelegate.swift", "utf8");
+    const swift = await readFile(
+      "packages/secure-journey-storage/ios/Sources/SecureJourneyStoragePlugin/SecureJourneyStoragePlugin.swift",
+      "utf8",
+    );
     expect(swift).toContain("SecRandomCopyBytes");
     expect(swift).toContain("SecItemDelete(keyIdentity");
     expect(swift).toContain("kSecAttrAccessibleWhenUnlockedThisDeviceOnly");

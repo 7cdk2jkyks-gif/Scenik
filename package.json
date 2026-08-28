@@ -50,6 +50,7 @@
     "@radix-ui/react-toggle-group": "^1.1.11",
     "@radix-ui/react-tooltip": "^1.2.8",
     "@revenuecat/purchases-capacitor": "^13.2.2",
+    "@scenik/secure-journey-storage": "file:packages/secure-journey-storage",
     "@supabase/supabase-js": "^2.108.1",
     "@tailwindcss/vite": "^4.2.1",
     "@tanstack/react-query": "^5.83.0",
