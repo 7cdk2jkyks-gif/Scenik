@@ -14,8 +14,10 @@ import {
   activateNativeJourneyOwner,
   setNativeOwnerActivationTimeoutSignalForTests,
   setProtectedJourneyStorageForTests,
+  setRawProtectedJourneyStorageForTests,
   type NativeJourneySlot,
 } from "./native-journey-storage";
+import { prepareAuthenticatedRouteEntry } from "./authenticated-route-entry";
 
 function storage(): Storage {
   const values = new Map<string, string>();
@@ -288,6 +290,45 @@ describe("protected sensitive route cache", () => {
     );
   });
 
+  test("web saved routes use the shared slot schema as their sole write allowlist", async () => {
+    await setVerifiedSensitiveCacheOwner(A);
+    await saveSavedRoutes([
+      validSavedRoute({
+        start_lat: 51,
+        start_lng: -1,
+        end_lat: 52,
+        end_lng: -2,
+        coordinates: { start: [51, -1], end: [52, -2] },
+        waypoints: [{ placeId: "provider-place" }],
+        highlights: ["private"],
+        diagnostics: { private: true },
+        providerResponse: { raw: true },
+        user_id: A,
+        arbitrary: { nested: { secret: true } },
+      }),
+    ]);
+
+    const raw = window.sessionStorage.getItem(webSavedRoutesKey(A)) ?? "";
+    expect(raw).toContain('"version":1');
+    expect(raw).not.toMatch(
+      /start_lat|start_lng|end_lat|end_lng|coordinates|waypoints|placeId|highlights|diagnostics|providerResponse|user_id|arbitrary|secret/,
+    );
+    expect(JSON.stringify(await loadSavedRoutes())).not.toMatch(
+      /coordinates|waypoints|placeId|diagnostics|providerResponse|user_id|arbitrary|secret/,
+    );
+
+    window.sessionStorage.setItem(
+      webSavedRoutesKey(A),
+      JSON.stringify({
+        version: 1,
+        data: [validSavedRoute({ scenic_score: Number.POSITIVE_INFINITY })],
+        savedAt: 1,
+      }),
+    );
+    expect(await loadSavedRoutes()).toBeNull();
+    expect(window.sessionStorage.getItem(webSavedRoutesKey(A))).toBeNull();
+  });
+
   test("current unversioned web wrappers migrate once and invalid wrappers are discarded", async () => {
     await setVerifiedSensitiveCacheOwner(A);
     window.sessionStorage.setItem(
@@ -355,6 +396,35 @@ describe("protected sensitive route cache", () => {
     expect(window.localStorage.length).toBe(0);
     await setVerifiedSensitiveCacheOwner(A); // restored verified session after an app restart
     expect((await loadLastPlan<{ directions: object }>())?.result.directions).toBeTruthy();
+  });
+
+  test("authenticated route entry does not assimilate the raw Capacitor plugin proxy", async () => {
+    setPlatform("ios");
+    const secure = protectedStorage();
+    let syntheticThenCalls = 0;
+    const rawPlugin = new Proxy(secure.plugin, {
+      get(target, property, receiver) {
+        if (property === "then") {
+          return (resolve: (value: string) => void) => {
+            syntheticThenCalls += 1;
+            resolve("assimilated");
+          };
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    setRawProtectedJourneyStorageForTests(rawPlugin);
+
+    const result = await prepareAuthenticatedRouteEntry({
+      sessionOutcome: "authenticated",
+      userId: A,
+      activateOwner: setVerifiedSensitiveCacheOwner,
+    });
+
+    expect(result).toEqual({ kind: "authenticated", ownerActivation: "activated" });
+    expect(syntheticThenCalls).toBe(0);
+    expect(secure.calls).toEqual([`setActiveOwner:${A}`]);
+    expect(isVerifiedSensitiveCacheOwner(A)).toBeTrue();
   });
 
   test("the Production persistence promise settles only after the native write", async () => {
@@ -530,7 +600,7 @@ describe("protected sensitive route cache", () => {
     expect((await loadLastPlan<{ title: string }>())?.result.title).toBe("B");
   });
 
-  test("verified legacy plaintext migrates once and is deleted", async () => {
+  test("legacy native plaintext is discarded without invoking uncancellable bridge writes", async () => {
     setPlatform("ios");
     const secure = protectedStorage();
     setProtectedJourneyStorageForTests(secure.plugin);
@@ -540,15 +610,12 @@ describe("protected sensitive route cache", () => {
     });
     window.localStorage.setItem("scenik:offline:owner:v1", A);
     window.localStorage.setItem(`scenik:offline:last-plan:v1:${A}`, legacy);
-    await setVerifiedSensitiveCacheOwner(A);
-    expect(
-      (await loadLastPlan<{ directions: { encodedPolyline: string } }>())?.result.directions
-        .encodedPolyline,
-    ).toBe("geometry");
+    expect(await setVerifiedSensitiveCacheOwner(A)).toBe("activated");
     expect(window.localStorage.length).toBe(0);
-    const writes = secure.calls.filter((call) => call === "set:last-plan").length;
-    await setVerifiedSensitiveCacheOwner(A);
-    expect(secure.calls.filter((call) => call === "set:last-plan").length).toBe(writes);
+    expect(secure.calls).not.toContain("set:last-plan");
+    expect(secure.calls).not.toContain("get:last-plan");
+    expect(secure.calls).not.toContain("remove:last-plan");
+    expect(await loadLastPlan()).toBeNull();
   });
 
   test("legacy plaintext with unverifiable ownership is discarded", async () => {
@@ -631,7 +698,7 @@ describe("protected sensitive route cache", () => {
     }
   });
 
-  test("hostile legacy payload is sanitized and invalid legacy payload is not adopted", async () => {
+  test("hostile and invalid legacy payloads are discarded rather than adopted", async () => {
     setPlatform("ios");
     const secure = protectedStorage();
     setProtectedJourneyStorageForTests(secure.plugin);
@@ -649,9 +716,9 @@ describe("protected sensitive route cache", () => {
       }),
     );
     await setVerifiedSensitiveCacheOwner(A);
-    expect([...secure.values.values()][0]).not.toMatch(
-      /providerResponse|diagnostics|user_id|placeId/,
-    );
+    expect(secure.values.size).toBe(0);
+    expect(window.localStorage.length).toBe(0);
+    expect(secure.calls).not.toContain("set:last-plan");
     await clearSensitiveRouteCache();
 
     window.localStorage.setItem("scenik:offline:owner:v1", A);

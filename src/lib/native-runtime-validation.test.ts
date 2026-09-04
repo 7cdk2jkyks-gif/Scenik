@@ -87,4 +87,30 @@ describe("temporary native runtime-validation containment", () => {
     expect(pluginSource).toContain("@objc(SecureJourneyStoragePlugin)");
     expect(pluginSource).toContain('public let jsName = "SecureJourneyStorage"');
   });
+
+  test("installed secure storage source exactly matches the tracked package", async () => {
+    const trackedSource = await readFile(
+      "packages/secure-journey-storage/ios/Sources/SecureJourneyStoragePlugin/SecureJourneyStoragePlugin.swift",
+      "utf8",
+    );
+    const installedSource = await readFile(
+      "node_modules/@scenik/secure-journey-storage/ios/Sources/SecureJourneyStoragePlugin/SecureJourneyStoragePlugin.swift",
+      "utf8",
+    );
+
+    expect(installedSource).toBe(trackedSource);
+    for (const requiredSecurityMarker of [
+      "import CryptoKit",
+      "import Security",
+      "private var activeOwner",
+      "maximumEncryptedFileBytes",
+      "AES.GCM.seal",
+      "AES.GCM.open",
+      "kSecAttrAccessibleWhenUnlockedThisDeviceOnly",
+      ".completeFileProtection",
+      "isExcludedFromBackup",
+    ]) {
+      expect(installedSource).toContain(requiredSecurityMarker);
+    }
+  });
 });

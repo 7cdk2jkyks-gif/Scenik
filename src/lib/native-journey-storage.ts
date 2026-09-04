@@ -83,10 +83,28 @@ export function nativeStorageDebug(event: NativeStorageDebugEvent): void {
 }
 
 let testPlugin: SecureJourneyPlugin | null | undefined;
-let pluginPromise: Promise<SecureJourneyPlugin | null> | null = null;
+let testRawPlugin: SecureJourneyPlugin | null | undefined;
+type LoadedSecureJourneyPlugin = { plugin: SecureJourneyPlugin };
+let pluginPromise: Promise<LoadedSecureJourneyPlugin | null> | null = null;
+
+export function wrapSecureJourneyPlugin(proxy: SecureJourneyPlugin): SecureJourneyPlugin {
+  return {
+    setActiveOwner: (options) => proxy.setActiveOwner(options),
+    clearActiveOwner: () => proxy.clearActiveOwner(),
+    set: (options) => proxy.set(options),
+    get: (options) => proxy.get(options),
+    remove: (options) => proxy.remove(options),
+  };
+}
 
 async function loadPlugin(): Promise<SecureJourneyPlugin | null> {
   if (testPlugin !== undefined) return testPlugin;
+  if (testRawPlugin !== undefined) {
+    pluginPromise ??= Promise.resolve(
+      testRawPlugin === null ? null : { plugin: wrapSecureJourneyPlugin(testRawPlugin) },
+    );
+    return (await pluginPromise)?.plugin ?? null;
+  }
   if (!isNativePlatform() || typeof window === "undefined") return null;
   // Protected persistent offline journeys are iOS-only for the current V1.
   // Android deliberately fails closed until an equivalent Keystore design exists.
@@ -98,13 +116,14 @@ async function loadPlugin(): Promise<SecureJourneyPlugin | null> {
         return null;
       }
       nativeStorageDebug("native_plugin_resolved");
-      return registerPlugin<SecureJourneyPlugin>("SecureJourneyStorage");
+      const proxy = registerPlugin<SecureJourneyPlugin>("SecureJourneyStorage");
+      return { plugin: wrapSecureJourneyPlugin(proxy) };
     })
     .catch(() => {
       nativeStorageDebug("native_plugin_unavailable");
       return null;
     });
-  return pluginPromise;
+  return (await pluginPromise)?.plugin ?? null;
 }
 
 export async function protectedJourneyStorage(): Promise<SecureJourneyPlugin | null> {
@@ -116,6 +135,16 @@ export function setProtectedJourneyStorageForTests(
   plugin: SecureJourneyPlugin | null | undefined,
 ): void {
   testPlugin = plugin;
+  testRawPlugin = undefined;
+  pluginPromise = null;
+}
+
+/** Test seam for exercising the real raw-proxy wrapping and cached lookup path. */
+export function setRawProtectedJourneyStorageForTests(
+  plugin: SecureJourneyPlugin | null | undefined,
+): void {
+  testPlugin = undefined;
+  testRawPlugin = plugin;
   pluginPromise = null;
 }
 

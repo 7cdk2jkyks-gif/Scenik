@@ -177,7 +177,10 @@ export async function setVerifiedSensitiveCacheOwner(
       if (activation === "activated") {
         verifiedOwnerId = next;
         nativeStorageDebug("owner_activation_succeeded");
-        await migrateLegacyNativeCache(next).catch(() => clearLegacyPlaintext());
+        // Legacy native cache data lived in WebView plaintext storage. Discard it
+        // instead of blocking authenticated route entry on owner-relative bridge
+        // writes that cannot be cancelled safely after a timeout.
+        clearLegacyPlaintext();
         return "activated";
       }
       nativeStorageDebug(
@@ -421,26 +424,7 @@ export async function clearLastPlan(): Promise<void> {
 }
 
 export function saveSavedRoutes<T>(list: T): Promise<void> {
-  const safeList = Array.isArray(list)
-    ? list.map((route) => {
-        if (!route || typeof route !== "object") return null;
-        const source = route as Record<string, unknown>;
-        return {
-          id: source.id,
-          is_public: source.is_public,
-          mood: source.mood,
-          theme: source.theme,
-          extra_minutes: source.extra_minutes,
-          title: source.title,
-          start_address: source.start_address,
-          end_address: source.end_address,
-          scenic_score: source.scenic_score,
-          narrative: source.narrative,
-        };
-      })
-    : null;
-  if (safeList === null) return Promise.resolve();
-  return write("saved-routes", SAVED_ROUTES_KEY, safeList);
+  return write("saved-routes", SAVED_ROUTES_KEY, list);
 }
 
 export async function loadSavedRoutes<T>(): Promise<T | null> {
@@ -484,49 +468,6 @@ function clearLegacyPlaintext(): void {
       /* unavailable storage */
     }
   }
-}
-
-async function migrateLegacyNativeCache(owner: string): Promise<void> {
-  if (typeof window === "undefined") return;
-  let storage: Storage;
-  try {
-    storage = window.localStorage;
-  } catch {
-    return;
-  }
-  const ownerMatches = storage.getItem(CACHE_OWNER_KEY)?.trim().toLowerCase() === owner;
-  const plugin = await protectedJourneyStorage();
-  const entries: Array<[string, NativeJourneySlot]> = [
-    [`${LAST_PLAN_KEY}:${owner}`, "last-plan"],
-    [`${SAVED_ROUTES_KEY}:${owner}`, "saved-routes"],
-  ];
-  for (const [key, slot] of entries) {
-    const value = storage.getItem(key);
-    if (value && ownerMatches && plugin) {
-      try {
-        const legacy: unknown = JSON.parse(value);
-        const record =
-          legacy && typeof legacy === "object" ? (legacy as Record<string, unknown>) : null;
-        const legacyData = slot === "last-plan" ? record?.result : record?.list;
-        const savedAt = typeof record?.savedAt === "number" ? record.savedAt : Date.now();
-        const envelope = protectedEnvelope(slot, legacyData, savedAt);
-        if (!envelope) throw new Error("INVALID_LEGACY_PAYLOAD");
-        const serialized = JSON.stringify(envelope);
-        await plugin.set({ slot, value: serialized });
-        const verified = await plugin.get({ slot });
-        if (!verified.value || !parseProtectedEnvelope(slot, verified.value))
-          await plugin.remove({ slot });
-      } catch {
-        try {
-          await plugin.remove({ slot });
-        } catch {
-          /* fail closed */
-        }
-      }
-    }
-    storage.removeItem(key);
-  }
-  clearLegacyPlaintext();
 }
 
 export async function clearSensitiveRouteCache(): Promise<void> {
