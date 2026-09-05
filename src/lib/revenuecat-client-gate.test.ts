@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import {
+  boxRevenueCatPlugin,
   RC_PRODUCT_ANNUAL,
   RC_PRODUCT_MONTHLY,
   RevenueCatClientGate,
@@ -116,6 +117,33 @@ function createGate(
 }
 
 describe("RevenueCat iOS Client Security Gate 1", () => {
+  test("boxes a Capacitor thenable proxy before it crosses Promise resolution", async () => {
+    let thenReads = 0;
+    let configureCalls = 0;
+    const rawPlugin = new Proxy(
+      {
+        configure: async () => {
+          configureCalls += 1;
+        },
+      },
+      {
+        get(target, property, receiver) {
+          if (property === "then") {
+            thenReads += 1;
+            return () => undefined;
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      },
+    );
+
+    const loaded = await Promise.resolve(boxRevenueCatPlugin(rawPlugin));
+    await loaded.plugin.configure();
+
+    expect(thenReads).toBe(0);
+    expect(configureCalls).toBe(1);
+  });
+
   test("metadata configuration before auth cannot purchase", async () => {
     const adapter = new FakeAdapter();
     const gate = createGate(adapter, async () => null);

@@ -3,6 +3,7 @@
 import { getPlatform, isNativePlatform } from "@/lib/native";
 import { supabase } from "@/integrations/supabase/client";
 import {
+  boxRevenueCatPlugin,
   RC_ENTITLEMENT_ID,
   RevenueCatClientGate,
   type RCOffering,
@@ -44,12 +45,12 @@ function withTimeout<T>(promise: Promise<T>, code: string): Promise<T> {
 
 async function loadPurchases() {
   const mod = await import("@revenuecat/purchases-capacitor");
-  return mod.Purchases;
+  return boxRevenueCatPlugin(mod.Purchases);
 }
 
 const adapter: RevenueCatAdapter = {
   async configure(appUserId) {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     await withTimeout(
       Purchases.configure({
         apiKey: getRevenueCatApiKey(),
@@ -60,23 +61,23 @@ const adapter: RevenueCatAdapter = {
     );
   },
   async getAppUserID() {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     return (await withTimeout(Purchases.getAppUserID(), "RC_IDENTITY_TIMEOUT")).appUserID;
   },
   async logIn(appUserId) {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     await withTimeout(Purchases.logIn({ appUserID: appUserId }), "RC_LOGIN_TIMEOUT");
   },
   async logOut() {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     await withTimeout(Purchases.logOut(), "RC_LOGOUT_TIMEOUT");
   },
   async getOfferings() {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     return withTimeout(Purchases.getOfferings(), "RC_OFFERING_TIMEOUT");
   },
   async purchasePackage(value) {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     return withTimeout(
       Purchases.purchasePackage({
         aPackage: value as Parameters<typeof Purchases.purchasePackage>[0]["aPackage"],
@@ -85,11 +86,11 @@ const adapter: RevenueCatAdapter = {
     );
   },
   async restorePurchases() {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     return withTimeout(Purchases.restorePurchases(), "RC_RESTORE_TIMEOUT");
   },
   async getCustomerInfo() {
-    const Purchases = await loadPurchases();
+    const { plugin: Purchases } = await loadPurchases();
     return withTimeout(Purchases.getCustomerInfo(), "RC_CUSTOMER_INFO_TIMEOUT");
   },
 };

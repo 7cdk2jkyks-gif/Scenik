@@ -71,6 +71,13 @@ export interface RevenueCatAdapter {
 
 export type ReadLiveAuthenticatedUserId = () => Promise<string | null>;
 
+// Capacitor plugins are proxies that may expose a synthetic `then` property.
+// Box the proxy before it crosses a Promise resolution boundary so it cannot be
+// assimilated as a thenable before the first native method is invoked.
+export function boxRevenueCatPlugin<T>(plugin: T): { plugin: T } {
+  return { plugin };
+}
+
 export type RevenueCatTransactionResult =
   | { status: "store_completed" }
   | { status: "cancelled" }
