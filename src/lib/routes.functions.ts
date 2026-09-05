@@ -1903,6 +1903,7 @@ export const planScenicRoute = createServerFn({ method: "POST" })
         try {
           const {
             buildRouteGenerationDiagnostic,
+            captureZeroExtraRouteDiagnostic,
             candidateByRequestLocalId,
             internalRouteDiagnosticResponse,
             serializeRouteGenerationDiagnostic,
@@ -2157,6 +2158,17 @@ export const planScenicRoute = createServerFn({ method: "POST" })
             },
           };
           const safeDiagnostic = buildRouteGenerationDiagnostic(diagnosticInput);
+          captureZeroExtraRouteDiagnostic({
+            diagnostic: safeDiagnostic,
+            mode: requestJourneyMode,
+            generationPath,
+            attemptsStarted: scenicRouteRequestsAttempted,
+            routesRequestCount: routesCallCount,
+            placesRequestCount: placesCallCount,
+            acceptedEvidenceCount: deduplicatedPlaceCount,
+            candidateCount: selection.candidates.length,
+            measuredExtraTimeSeconds: selection.measuredExtraTimeSeconds,
+          });
           internalRouteDiagnosticFields = internalRouteDiagnosticResponse(
             exposeInternalDiagnostics,
             safeDiagnostic,

@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildRouteGenerationDiagnostic,
+  captureZeroExtraRouteDiagnostic,
   candidateByRequestLocalId,
   formatRouteGenerationDiagnosticForClipboard,
   internalRouteDiagnosticResponse,
   runSequentialLongAttempts,
   serializeRouteGenerationDiagnostic,
 } from "./route-generation-diagnostics";
+import { createPositiveAllowanceProductionCoordinator } from "./corridor-exploration";
+import { EVIDENCE_ASSOCIATION_MAX_PLACES } from "./route-evidence-association";
+import { MAX_SCENIC_ROUTE_ATTEMPTS } from "./route-duration-refinement";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -103,6 +107,182 @@ describe("sequential long-budget attempts", () => {
 });
 
 describe("route-generation diagnostic log", () => {
+  const zeroExtraDiagnostic = () =>
+    buildRouteGenerationDiagnostic({
+      correlationId: "route-zero-1",
+      requestedExtraMinutes: 60,
+      baselineDurationSeconds: 7_200,
+      plannedExplorationStages: [
+        {
+          radiusMeters: 1_000,
+          sampleCap: 3,
+          cumulativePlaceCap: 15,
+          cumulativeRouteCap: 3,
+          targetExtraMinutes: [30, 45, 55],
+        },
+      ],
+      attemptsPlanned: 3,
+      attemptsCompleted: 2,
+      intendedTargetMinutes: [30, 45],
+      adaptiveTargetMinutes: [],
+      actualAddedMinutesReturned: 0,
+      outcomeClassification: "BASELINE_FALLBACK",
+      candidateEligibility: [
+        {
+          candidateId: "baseline-0",
+          candidateSource: "fastest",
+          explorationStage: null,
+          intendedTargetMinutes: null,
+          adaptiveTargetMinutes: null,
+          actualAddedMinutes: 0,
+          outcomeClassification: "ELIGIBLE",
+          duplicateEligible: true,
+          budgetEligible: true,
+          qualityEligible: true,
+          scenicScore: 45,
+          selected: true,
+          rejectionReason: null,
+        },
+        {
+          candidateId: "scenic-1",
+          candidateSource: "scenik",
+          explorationStage: 1,
+          intendedTargetMinutes: 30,
+          adaptiveTargetMinutes: null,
+          actualAddedMinutes: 18,
+          outcomeClassification: "BELOW_ABSOLUTE_QUALITY_FLOOR",
+          duplicateEligible: true,
+          budgetEligible: true,
+          qualityEligible: false,
+          scenicScore: 52,
+          evidenceEligible: true,
+          routeShapeEligible: true,
+          selected: false,
+          rejectionReason: "BELOW_ABSOLUTE_QUALITY_FLOOR",
+        },
+        {
+          candidateId: "scenic-2",
+          candidateSource: "scenik",
+          explorationStage: 1,
+          intendedTargetMinutes: 45,
+          adaptiveTargetMinutes: null,
+          actualAddedMinutes: 22,
+          outcomeClassification: "BELOW_ABSOLUTE_QUALITY_FLOOR",
+          duplicateEligible: true,
+          budgetEligible: true,
+          qualityEligible: false,
+          scenicScore: 51,
+          evidenceEligible: true,
+          routeShapeEligible: true,
+          selected: false,
+          rejectionReason: "BELOW_ABSOLUTE_QUALITY_FLOOR",
+        },
+      ],
+      candidateScenicScores: [45, 52, 51],
+      finalSelectionReason: "BASELINE_FALLBACK",
+      totalServerProcessingDurationMs: 1_200,
+    });
+
+  it("captures one compact sanitized summary for a non-zero request returning under 30 seconds", () => {
+    const logs: string[] = [];
+    const line = captureZeroExtraRouteDiagnostic({
+      diagnostic: zeroExtraDiagnostic(),
+      mode: "scenic",
+      generationPath: "scenic-exploration",
+      attemptsStarted: 2,
+      routesRequestCount: 3,
+      placesRequestCount: 6,
+      acceptedEvidenceCount: 12,
+      candidateCount: 3,
+      measuredExtraTimeSeconds: 0,
+      log: (message) => logs.push(message),
+    });
+
+    assert.equal(logs.length, 1);
+    assert.equal(line, logs[0]);
+    const payload = JSON.parse(line!.slice("scenik-zero-extra-diagnostic-v1 ".length));
+    assert.equal(payload.requestedExtraMinutes, 60);
+    assert.equal(payload.scenicExploration, true);
+    assert.deepEqual(payload.plannedTargetMinutes, [30, 45, 55]);
+    assert.deepEqual(payload.candidateAddedMinutes, [0, 18, 22]);
+    assert.equal(payload.positiveTimeCandidateExisted, true);
+    assert.equal(payload.positiveTimeEligibleCandidateExisted, false);
+    assert.equal(payload.selectedCandidateAddedMinutes, 0);
+    assert.equal(payload.measuredExtraTimeSeconds, 0);
+  });
+
+  it("does not capture successful positive-time results", () => {
+    const logs: string[] = [];
+    assert.equal(
+      captureZeroExtraRouteDiagnostic({
+        diagnostic: zeroExtraDiagnostic(),
+        mode: "scenic",
+        generationPath: "scenic-exploration",
+        attemptsStarted: 2,
+        routesRequestCount: 3,
+        placesRequestCount: 6,
+        acceptedEvidenceCount: 12,
+        candidateCount: 3,
+        measuredExtraTimeSeconds: 30,
+        log: (message) => logs.push(message),
+      }),
+      null,
+    );
+    assert.deepEqual(logs, []);
+  });
+
+  it("stores only allow-listed aggregates and never raw/private diagnostic extras", () => {
+    const hostile = Object.assign(zeroExtraDiagnostic(), {
+      address: "Private address",
+      coordinates: [51.7, -1.2],
+      placeId: "private-place-id",
+      polyline: "private-polyline",
+      userId: "private-user",
+      token: "private-token",
+      providerPayload: { secret: "private-payload" },
+    });
+    const line = captureZeroExtraRouteDiagnostic({
+      diagnostic: hostile,
+      mode: "scenic",
+      generationPath: "scenic-exploration",
+      attemptsStarted: 2,
+      routesRequestCount: 3,
+      placesRequestCount: 6,
+      acceptedEvidenceCount: 12,
+      candidateCount: 3,
+      measuredExtraTimeSeconds: 0,
+      log: () => undefined,
+    })!;
+    const payload = JSON.parse(line.slice("scenik-zero-extra-diagnostic-v1 ".length));
+    assert.deepEqual(payload.rejectionReasonHistogram, {
+      BELOW_ABSOLUTE_QUALITY_FLOOR: 2,
+    });
+    assert.equal(Array.isArray(payload.candidateEligibility), true);
+    for (const forbidden of [
+      "Private address",
+      "51.7",
+      "private-place-id",
+      "private-polyline",
+      "private-user",
+      "private-token",
+      "private-payload",
+      "candidateId",
+    ]) {
+      assert.equal(line.includes(forbidden), false);
+    }
+  });
+
+  it("preserves the frozen provider ceilings", () => {
+    const coordinator = createPositiveAllowanceProductionCoordinator({ candidates: [] });
+    assert.deepEqual(coordinator.counts(), {
+      placesRequestsStarted: 0,
+      routeRequestsStarted: 0,
+      remainingRouteRequests: 6,
+    });
+    assert.equal(MAX_SCENIC_ROUTE_ATTEMPTS, 6);
+    assert.equal(EVIDENCE_ASSOCIATION_MAX_PLACES, 70);
+  });
+
   it("keeps every processed ordinary target, including no-plan and collision outcomes", () => {
     const serialized = serializeRouteGenerationDiagnostic({
       correlationId: "route-target-lineage",

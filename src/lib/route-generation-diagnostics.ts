@@ -175,6 +175,13 @@ function safeScenicRequestCount(value: unknown): number | null {
   return count != null && count <= 6 ? count : null;
 }
 
+/** Baseline and the Google alternatives envelope are counted separately from
+ * the unchanged six-attempt scenic-route ceiling. */
+function safeTotalRouteRequestCount(value: unknown): number | null {
+  const count = safeNonNegativeNumber(value, true);
+  return count != null && count <= 8 ? count : null;
+}
+
 function safeEvidenceAssociationStatus(value: unknown): string | null {
   return typeof value === "string" && SAFE_EVIDENCE_ASSOCIATION_STATUSES.has(value) ? value : null;
 }
@@ -454,6 +461,119 @@ export function buildRouteGenerationDiagnostic(input: {
 }
 
 export type RouteGenerationDiagnostic = ReturnType<typeof buildRouteGenerationDiagnostic>;
+
+const ZERO_EXTRA_DIAGNOSTIC_PREFIX = "scenik-zero-extra-diagnostic-v1";
+
+function safeDiagnosticLabel(value: unknown): string {
+  return typeof value === "string" && /^[A-Z0-9_]{1,64}$/.test(value) ? value : "OTHER";
+}
+
+/**
+ * Emits one compact, coordinate-free server log only for a scenic request that
+ * returned less than 30 seconds above baseline. Vercel's bounded runtime-log
+ * retention is the storage mechanism; nothing is exposed in the route response.
+ */
+export function captureZeroExtraRouteDiagnostic(input: {
+  diagnostic: RouteGenerationDiagnostic;
+  mode: "fastest" | "scenic";
+  generationPath: "fastest" | "zero-allowance-personalised" | "scenic-exploration";
+  attemptsStarted: number;
+  routesRequestCount: number;
+  placesRequestCount: number;
+  acceptedEvidenceCount: number;
+  candidateCount: number;
+  measuredExtraTimeSeconds: number;
+  log?: (message: string) => void;
+}): string | null {
+  const requestedExtraMinutes = safeNonNegativeNumber(input.diagnostic.requestedExtraMinutes, true);
+  const measuredExtraTimeSeconds = safeNonNegativeNumber(input.measuredExtraTimeSeconds, true);
+  if (
+    requestedExtraMinutes == null ||
+    requestedExtraMinutes === 0 ||
+    measuredExtraTimeSeconds == null ||
+    measuredExtraTimeSeconds >= 30
+  )
+    return null;
+
+  const candidates = input.diagnostic.candidateEligibility;
+  const rejectionReasonHistogram = candidates.reduce<Record<string, number>>(
+    (counts, candidate) => {
+      if (candidate.selected) return counts;
+      const reason = safeDiagnosticLabel(
+        candidate.rejectionReason ?? candidate.outcomeClassification,
+      );
+      counts[reason] = (counts[reason] ?? 0) + 1;
+      return counts;
+    },
+    {},
+  );
+  const candidateEligibility = candidates.map((candidate) => ({
+    addedMinutes: safeNonNegativeNumber(candidate.actualAddedMinutes),
+    duplicateEligible: safeBoolean(candidate.duplicateEligible),
+    budgetEligible: safeBoolean(candidate.budgetEligible),
+    qualityEligible: safeBoolean(candidate.qualityEligible),
+    evidenceEligible: safeBoolean(candidate.evidenceEligible),
+    routeShapeEligible: safeBoolean(candidate.routeShapeEligible),
+    eligible:
+      candidate.duplicateEligible === true &&
+      candidate.budgetEligible === true &&
+      candidate.qualityEligible === true &&
+      candidate.evidenceEligible === true &&
+      candidate.routeShapeEligible !== false,
+    classification: safeDiagnosticLabel(candidate.outcomeClassification),
+  }));
+  const positiveCandidates = candidateEligibility.filter(
+    (candidate) => candidate.addedMinutes != null && candidate.addedMinutes > 0,
+  );
+  const selected = candidates.find((candidate) => candidate.selected);
+  const payload = {
+    correlationId: /^[a-z0-9-]{1,64}$/i.test(input.diagnostic.correlationId)
+      ? input.diagnostic.correlationId
+      : "invalid",
+    requestedExtraMinutes,
+    baselineDurationSeconds: safeNonNegativeNumber(input.diagnostic.baselineDurationSeconds, true),
+    mode: input.mode,
+    scenicExploration: input.generationPath === "scenic-exploration",
+    plannedTargetMinutes: input.diagnostic.plannedExplorationStages.flatMap((stage) =>
+      stage.targetExtraMinutes.filter((target) => safeNonNegativeNumber(target, true) != null),
+    ),
+    attemptsPlanned: safeScenicRequestCount(input.diagnostic.attemptsPlanned),
+    attemptsStarted: safeScenicRequestCount(input.attemptsStarted),
+    attemptsCompleted: safeScenicRequestCount(input.diagnostic.attemptsCompleted),
+    routesRequestCount: safeTotalRouteRequestCount(input.routesRequestCount),
+    placesRequestCount:
+      Number.isSafeInteger(input.placesRequestCount) &&
+      input.placesRequestCount >= 0 &&
+      input.placesRequestCount <= 15
+        ? input.placesRequestCount
+        : null,
+    acceptedEvidenceCount:
+      Number.isSafeInteger(input.acceptedEvidenceCount) &&
+      input.acceptedEvidenceCount >= 0 &&
+      input.acceptedEvidenceCount <= 70
+        ? input.acceptedEvidenceCount
+        : null,
+    candidateCount: safeNonNegativeNumber(input.candidateCount, true),
+    candidateAddedMinutes: candidateEligibility.map((candidate) => candidate.addedMinutes),
+    candidateEligibility,
+    rejectionReasonHistogram,
+    positiveTimeCandidateExisted: positiveCandidates.length > 0,
+    positiveTimeEligibleCandidateExisted: positiveCandidates.some(
+      (candidate) => candidate.eligible,
+    ),
+    selectedCandidateAddedMinutes: safeNonNegativeNumber(selected?.actualAddedMinutes),
+    finalSelectionReason: safeFinalSelectionReason(input.diagnostic.finalSelectionReason),
+    measuredExtraTimeSeconds,
+    outcomeClassification: safeDiagnosticLabel(input.diagnostic.outcomeClassification),
+  };
+  const line = `${ZERO_EXTRA_DIAGNOSTIC_PREFIX} ${JSON.stringify(payload)}`;
+  try {
+    (input.log ?? console.info)(line);
+  } catch {
+    // Diagnostics must never affect route generation.
+  }
+  return line;
+}
 
 /**
  * Server-response projection. A false server-authorised gate returns no
