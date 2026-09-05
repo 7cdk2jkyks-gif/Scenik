@@ -38,6 +38,7 @@ import {
 import { detectLocaleUnits } from "@/lib/units";
 import { getMyBadges, getCustomerPortalUrl, restorePurchases } from "@/lib/payments.functions";
 import { useSubscription, useUsage } from "@/hooks/useSubscription";
+import { useRCStoreState } from "@/hooks/useRevenueCat";
 import { getPaddleEnvironment } from "@/lib/paddle";
 import { BadgeGrid } from "@/components/BadgeGrid";
 import { capture, reset as resetAnalytics } from "@/lib/analytics/client";
@@ -52,6 +53,11 @@ import {
   type NarrationVoiceStyle,
 } from "@/lib/scenic-narration";
 import { createBrowserSpeechBoundary, type LocalSpeechBoundary } from "@/lib/local-speech";
+import {
+  restoreRevenueCatPurchases,
+  waitForServerPremium,
+  type RevenueCatTransactionResult,
+} from "@/lib/revenuecat";
 
 const VOICE_PREVIEW_LINE = "Welcome to Scenik. Let’s take the road worth remembering.";
 
@@ -465,6 +471,18 @@ function DangerZone() {
   );
 }
 
+function nativeRestoreError(outcome: RevenueCatTransactionResult): Error {
+  const message =
+    outcome.status === "busy"
+      ? "Another subscription action is already in progress."
+      : outcome.status === "pending"
+        ? "The restored purchase is still pending approval."
+        : outcome.status === "identity_error"
+          ? "We couldn’t verify the subscription account. Please sign in again."
+          : "App Store purchases could not be restored right now.";
+  return new Error(message);
+}
+
 function SubscriptionSection() {
   const qc = useQueryClient();
   const sub = useSubscription();
@@ -473,16 +491,26 @@ function SubscriptionSection() {
   const restoreFn = useServerFn(restorePurchases);
   const [portalLoading, setPortalLoading] = useState(false);
   const isPremium = sub.data?.isPremium ?? false;
-  const isNativePremium = sub.isNative && !!sub.rc?.isPremium;
+  const routeUser = Route.useRouteContext().user as { id?: string } | undefined;
+  const userId = routeUser?.id ?? null;
+  const rcStore = useRCStoreState(userId);
+  const isNativePremium = sub.isNative && isPremium && !sub.data?.subscription;
 
   const restore = useMutation({
     mutationFn: async () => {
-      // On native, ask the store first so RC updates the entitlement.
       if (sub.isNative) {
-        const { restoreRC } = await import("@/lib/revenuecat");
-        const state = await restoreRC();
-        await qc.invalidateQueries({ queryKey: ["rc-premium"] });
-        if (state.isPremium) return { restored: true as const };
+        if (!userId) throw new Error("RC_IDENTITY_FAILED");
+        const outcome = await restoreRevenueCatPurchases(userId);
+        if (outcome.status !== "store_completed") throw nativeRestoreError(outcome);
+        const activation = await waitForServerPremium({
+          readAuthoritativePremium: async () => {
+            const refreshed = await sub.refetch();
+            return refreshed.data?.isPremium === true;
+          },
+        });
+        return activation === "active"
+          ? { restored: true as const }
+          : { restored: false as const, reason: "activation_pending" as const };
       }
       return restoreFn({ data: {} });
     },
@@ -496,6 +524,8 @@ function SubscriptionSection() {
         toast.error("No active subscription found to restore.");
       } else if (result?.reason === "missing_product_info") {
         toast.error("Subscription data is incomplete. Please contact support.");
+      } else if (result?.reason === "activation_pending") {
+        toast.message("The App Store restore completed, but Premium is not server-verified yet.");
       } else {
         toast.error("Could not restore purchases.");
       }
@@ -506,7 +536,7 @@ function SubscriptionSection() {
   async function openPortal() {
     // Native purchases must be managed via Apple/Google, not a web portal.
     if (isNativePremium) {
-      const url = sub.rc?.managementURL ?? "https://apps.apple.com/account/subscriptions";
+      const url = rcStore.data?.managementURL ?? "https://apps.apple.com/account/subscriptions";
       window.open(url, "_blank");
       return;
     }

@@ -3,87 +3,90 @@ import { useEffect } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { isNativePlatform } from "@/lib/native";
 import {
+  clearRevenueCatIdentity,
   getCurrentOffering,
-  getPremiumState,
-  initRevenueCat,
-  rcLogIn,
-  rcLogOut,
+  getRevenueCatStoreState,
+  synchronizeRevenueCatIdentity,
   type RCOffering,
-  type RCPremiumState,
+  type RCStoreState,
 } from "@/lib/revenuecat";
+import { isCanonicalUserId, revenueCatCustomerQueryKey } from "@/lib/revenuecat-client-gate";
 
-const EMPTY_STATE: RCPremiumState = {
-  isPremium: false,
+const EMPTY_STATE: RCStoreState = {
+  storeEntitlementPresent: false,
   willRenew: false,
   expirationDate: null,
   productIdentifier: null,
   managementURL: null,
+  verification: null,
 };
 
-/**
- * Bootstraps RevenueCat once per app session on native platforms:
- * - configure() with the user's stable Supabase UUID (or anonymous)
- * - logIn on SIGNED_IN, logOut on SIGNED_OUT
- * - refresh CustomerInfo on foreground
- *
- * Safe no-op on web.
- */
+/** Keeps the SDK identity sequenced with Supabase auth. Transactions repeat
+ * identity verification and never rely on this bootstrap having succeeded. */
 export function useRevenueCatBootstrap() {
   const qc = useQueryClient();
   useEffect(() => {
     if (!isNativePlatform()) return;
-    let unsubbed = false;
+    let disposed = false;
 
-    (async () => {
-      const { data } = await supabase.auth.getUser();
-      const u = data.user;
-      const stableId = u && !(u as { is_anonymous?: boolean }).is_anonymous ? u.id : undefined;
-      if (unsubbed) return;
-      await initRevenueCat(stableId).catch(() => undefined);
-      qc.invalidateQueries({ queryKey: ["rc-premium"] });
-    })();
-
-    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
-      const u = session?.user;
-      const stableId = u && !(u as { is_anonymous?: boolean }).is_anonymous ? u.id : undefined;
-      if (event === "SIGNED_IN" || event === "USER_UPDATED") {
-        if (stableId) void rcLogIn(stableId);
-      } else if (event === "SIGNED_OUT") {
-        void rcLogOut();
-      }
-      qc.invalidateQueries({ queryKey: ["rc-premium"] });
-    });
-
-    // Refresh entitlement whenever the tab/app returns to the foreground.
-    const onVisible = () => {
-      if (document.visibilityState === "visible") {
-        qc.invalidateQueries({ queryKey: ["rc-premium"] });
+    const synchronize = async (userId: string | null) => {
+      await qc.cancelQueries({ queryKey: ["rc-customer-info"] });
+      qc.removeQueries({ queryKey: ["rc-customer-info"] });
+      try {
+        if (userId && isCanonicalUserId(userId)) {
+          await synchronizeRevenueCatIdentity(userId);
+          if (!disposed)
+            await qc.invalidateQueries({ queryKey: revenueCatCustomerQueryKey(userId) });
+        } else {
+          await clearRevenueCatIdentity();
+        }
+      } catch {
+        // Identity remains fail-closed; transaction functions verify independently.
       }
     };
-    document.addEventListener("visibilitychange", onVisible);
 
+    void supabase.auth.getUser().then(({ data }) => {
+      const user = data.user;
+      const stableId = user && !(user as { is_anonymous?: boolean }).is_anonymous ? user.id : null;
+      if (!disposed) void synchronize(stableId);
+    });
+
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
+      const user = session?.user;
+      const stableId = user && !(user as { is_anonymous?: boolean }).is_anonymous ? user.id : null;
+      void synchronize(stableId);
+    });
+
+    const onVisible = () => {
+      if (document.visibilityState === "visible")
+        void qc.invalidateQueries({ queryKey: ["rc-customer-info"] });
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
-      unsubbed = true;
+      disposed = true;
       authSub.subscription.unsubscribe();
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [qc]);
 }
 
-export function useRCPremium() {
-  return useQuery<RCPremiumState>({
-    queryKey: ["rc-premium"],
-    queryFn: async () => (isNativePlatform() ? await getPremiumState() : EMPTY_STATE),
-    enabled: isNativePlatform(),
+export function useRCStoreState(userId: string | null | undefined) {
+  const canonical = isCanonicalUserId(userId) ? userId : null;
+  return useQuery<RCStoreState>({
+    queryKey: revenueCatCustomerQueryKey(canonical),
+    queryFn: async () =>
+      isNativePlatform() && canonical ? await getRevenueCatStoreState(canonical) : EMPTY_STATE,
+    enabled: isNativePlatform() && !!canonical,
     staleTime: 30_000,
     refetchOnWindowFocus: true,
-    initialData: EMPTY_STATE,
+    placeholderData: EMPTY_STATE,
   });
 }
 
 export function useRCOffering() {
   return useQuery<RCOffering | null>({
-    queryKey: ["rc-offering"],
+    queryKey: ["rc-offering", "default"],
     queryFn: async () => (isNativePlatform() ? await getCurrentOffering() : null),
     enabled: isNativePlatform(),
     staleTime: 5 * 60_000,

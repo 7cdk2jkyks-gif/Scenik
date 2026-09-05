@@ -7,7 +7,7 @@ import { Logo } from "@/components/Logo";
 import { supabase } from "@/integrations/supabase/client";
 import { useState } from "react";
 import { useSubscription, useUsage } from "@/hooks/useSubscription";
-import { useRCOffering, useRCPremium } from "@/hooks/useRevenueCat";
+import { useRCOffering, useRCStoreState } from "@/hooks/useRevenueCat";
 import { usePaddleCheckout } from "@/hooks/usePaddleCheckout";
 import { useServerFn } from "@tanstack/react-start";
 import { useQueryClient } from "@tanstack/react-query";
@@ -23,7 +23,13 @@ import { Crown } from "lucide-react";
 import { capture } from "@/lib/analytics/client";
 import { AnalyticsEvent } from "@/lib/analytics/events";
 import { isNativePlatform, getPlatform } from "@/lib/native";
-import { APPLE_MANAGE_SUBSCRIPTIONS_URL, purchaseRCPackage, restoreRC } from "@/lib/revenuecat";
+import {
+  APPLE_MANAGE_SUBSCRIPTIONS_URL,
+  purchaseRevenueCatPlan,
+  restoreRevenueCatPurchases,
+  waitForServerPremium,
+  type RevenueCatTransactionResult,
+} from "@/lib/revenuecat";
 import { getPublicOrigin } from "@/lib/native";
 
 export const Route = createFileRoute("/pricing")({
@@ -62,9 +68,22 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
+function showNativeTransactionError(outcome: RevenueCatTransactionResult): void {
+  const message =
+    outcome.status === "busy"
+      ? "Another subscription action is already in progress."
+      : outcome.status === "identity_error"
+        ? "We couldn’t verify the subscription account. Please sign in again and retry."
+        : outcome.status === "offering_error"
+          ? "The App Store subscription products are unavailable or incorrectly configured."
+          : "Subscriptions are temporarily unavailable. Please try again later.";
+  toast.error(message);
+}
+
 function PricingPage() {
   const navigate = useNavigate();
   const [userEmail, setUserEmail] = useState<string | undefined>();
+  const [userId, setUserId] = useState<string | null>(null);
   const [authed, setAuthed] = useState(false);
   const sub = useSubscription();
   const usage = useUsage();
@@ -86,32 +105,37 @@ function PricingPage() {
       const u = data.user;
       const realUser = !!u && !(u as { is_anonymous?: boolean }).is_anonymous;
       setUserEmail(realUser ? (u!.email ?? undefined) : undefined);
+      setUserId(realUser ? u!.id : null);
       setAuthed(realUser);
     });
   }, []);
 
   const native = isNativePlatform();
   const rcOffering = useRCOffering();
-  const rcPremium = useRCPremium();
+  const rcStore = useRCStoreState(userId);
   const isPremium = sub.data?.isPremium ?? false;
-  const isNativePremium = native && !!rcPremium.data?.isPremium;
+  const isNativePremium = native && isPremium && !sub.data?.subscription;
   const priceId = billing === "monthly" ? "scenik_premium_monthly_v2" : "scenik_premium_annual_v2";
 
-  // On native, prefer localised Apple/Play pricing from RevenueCat so the UI
-  // matches what StoreKit will actually charge. Fall back to Paddle web
-  // pricing when RC hasn't loaded yet.
+  // Native pricing is shown only from validated StoreKit metadata. Web Paddle
+  // pricing remains unchanged.
   const rcPkg = billing === "monthly" ? rcOffering.data?.monthly : rcOffering.data?.annual;
-  const priceLabel =
-    native && rcPkg?.priceString ? rcPkg.priceString : billing === "monthly" ? "£4.99" : "£49.99";
+  const priceLabel = native
+    ? (rcPkg?.priceString ?? "Price unavailable")
+    : billing === "monthly"
+      ? "£4.99"
+      : "£49.99";
   const periodLabel = billing === "monthly" ? "/ month" : "/ year";
   const renewalCopy = native
-    ? `Billed ${priceLabel} per ${billing === "monthly" ? "month" : "year"}. Automatically renews until you cancel in Settings › Apple ID › Subscriptions.`
+    ? rcPkg
+      ? `Billed ${priceLabel} per ${billing === "monthly" ? "month" : "year"}. Automatically renews until you cancel in Settings › Apple ID › Subscriptions.`
+      : "App Store pricing is currently unavailable. No purchase can be started."
     : billing === "monthly"
       ? "Billed £4.99 every month. Automatically renews until you cancel."
       : "Billed £49.99 every year — get 2 months free (works out at £4.17/month). Automatically renews until you cancel.";
 
   async function handleUpgrade() {
-    if (!authed) {
+    if (!authed || !userId) {
       navigate({ to: "/auth" });
       return;
     }
@@ -129,30 +153,31 @@ function PricingPage() {
 
       setPurchaseLoading(true);
       try {
-        let offering = rcOffering.data;
-        if (!offering) {
-          const refreshed = await rcOffering.refetch();
-          offering = refreshed.data ?? null;
-        }
-        const purchasePackage = billing === "monthly" ? offering?.monthly : offering?.annual;
-        if (!purchasePackage) {
-          toast.error("Subscriptions aren’t available in this test build yet.");
-          return;
-        }
-        const outcome = await purchaseRCPackage(purchasePackage);
+        const outcome = await purchaseRevenueCatPlan(userId, billing);
         if (outcome.status === "cancelled") return;
-        if (outcome.status === "error") {
-          capture(AnalyticsEvent.PremiumCheckoutError, {
-            error_code: "RC_PURCHASE_UNAVAILABLE",
-            billing_period: billing,
-            platform: getPlatform(),
-          });
-          toast.error(outcome.message);
+        if (outcome.status === "pending") {
+          toast.message(
+            "Payment is pending approval. Premium will activate after Apple confirms it.",
+          );
           return;
         }
-        await qc.invalidateQueries({ queryKey: ["rc-premium"] });
+        if (outcome.status !== "store_completed") {
+          showNativeTransactionError(outcome);
+          return;
+        }
+        toast.message("Activating Premium…");
+        const activation = await waitForServerPremium({
+          readAuthoritativePremium: async () => {
+            const refreshed = await sub.refetch();
+            return refreshed.data?.isPremium === true;
+          },
+        });
         await qc.invalidateQueries({ queryKey: ["subscription"] });
-        toast.success("Welcome to Premium!");
+        if (activation === "active") toast.success("Welcome to Premium!");
+        else
+          toast.message(
+            "Your purchase completed, but Premium is still activating. You can safely try Restore purchases shortly.",
+          );
         return;
       } catch {
         toast.error("Subscriptions aren’t available in this test build yet.");
@@ -186,22 +211,39 @@ function PricingPage() {
   }
 
   async function handleRestore() {
+    if (!authed || !userId) {
+      navigate({ to: "/auth" });
+      return;
+    }
     setRestoreLoading(true);
     try {
-      let nativePremium = false;
       if (native) {
-        try {
-          const state = await restoreRC();
-          nativePremium = state.isPremium;
-        } catch (e) {
-          console.warn("[restore] native restore failed", e);
+        const outcome = await restoreRevenueCatPurchases(userId);
+        if (outcome.status === "cancelled") return;
+        if (outcome.status === "pending") {
+          toast.message("The restored purchase is still pending approval.");
+          return;
         }
+        if (outcome.status !== "store_completed") {
+          showNativeTransactionError(outcome);
+          return;
+        }
+        toast.message("Checking your Premium access…");
+        const activation = await waitForServerPremium({
+          readAuthoritativePremium: async () => {
+            const refreshed = await sub.refetch();
+            return refreshed.data?.isPremium === true;
+          },
+        });
+        if (activation === "active") toast.success("Premium restored.");
+        else
+          toast.message("No server-verified Premium subscription is active on this account yet.");
+        return;
       }
-      await qc.invalidateQueries({ queryKey: ["rc-premium"] });
       await qc.invalidateQueries({ queryKey: ["subscription"] });
       await qc.invalidateQueries({ queryKey: ["usage"] });
-      await sub.refetch();
-      const found = nativePremium || !!sub.data?.isPremium;
+      const refreshed = await sub.refetch();
+      const found = refreshed.data?.isPremium === true;
       capture(AnalyticsEvent.PremiumSubscriptionRestored, { found });
       if (found) toast.success("Premium restored.");
       else toast.message("No active Premium subscription found on this account.");
@@ -215,7 +257,7 @@ function PricingPage() {
   async function openPortal() {
     // Apple/Google policy: manage subs from the OS store, not a web portal.
     if (isNativePremium || (native && !sub.data?.subscription)) {
-      const url = rcPremium.data?.managementURL ?? APPLE_MANAGE_SUBSCRIPTIONS_URL;
+      const url = rcStore.data?.managementURL ?? APPLE_MANAGE_SUBSCRIPTIONS_URL;
       window.open(url, "_blank");
       return;
     }
@@ -375,7 +417,8 @@ function PricingPage() {
                 onClick={() => setBilling("annual")}
                 className={`rounded-full px-3 py-1 font-medium transition ${billing === "annual" ? "bg-background text-ink shadow-sm" : "text-muted-foreground"}`}
               >
-                Annual <span className="ml-1 text-primary">2 months free</span>
+                Annual
+                {!native && <span className="ml-1 text-primary">2 months free</span>}
               </button>
             </div>
           )}
@@ -437,14 +480,18 @@ function PricingPage() {
             <Button
               className="mt-6 w-full shadow-stamp"
               onClick={handleUpgrade}
-              disabled={loading || purchaseLoading}
+              disabled={loading || purchaseLoading || (native && (!rcPkg || rcOffering.isFetching))}
             >
               {loading || purchaseLoading ? (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               ) : (
                 <Crown className="mr-2 h-4 w-4" />
               )}
-              {authed ? `Upgrade to Premium — ${priceLabel}${periodLabel}` : "Sign in to upgrade"}
+              {!authed
+                ? "Sign in to upgrade"
+                : native && !rcPkg
+                  ? "App Store pricing unavailable"
+                  : `Upgrade to Premium — ${priceLabel}${periodLabel}`}
             </Button>
           )}
         </Card>

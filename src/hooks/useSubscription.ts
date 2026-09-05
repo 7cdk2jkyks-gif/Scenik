@@ -3,13 +3,11 @@ import { useServerFn } from "@tanstack/react-start";
 import { getMySubscription, getMyUsage } from "@/lib/payments.functions";
 import { getPaddleEnvironment } from "@/lib/paddle";
 import { isNativePlatform } from "@/lib/native";
-import { useRCPremium } from "@/hooks/useRevenueCat";
+import { serverAuthoritativePremium } from "@/lib/revenuecat-client-gate";
 
 /**
- * On the web this is the Paddle subscription record.
- * On native (iOS/Android) RevenueCat's `premium` entitlement is the source of
- * truth for Apple/Google purchases, but we still surface the Paddle record
- * (in case the same account previously bought via the website).
+ * Every platform consumes the same server-persisted entitlement decision.
+ * RevenueCat CustomerInfo is deliberately absent from this authorization path.
  */
 export function useSubscription() {
   const fn = useServerFn(getMySubscription);
@@ -18,25 +16,12 @@ export function useSubscription() {
     queryFn: () => fn({ data: { environment: getPaddleEnvironment() } }),
     staleTime: 30_000,
   });
-  const rc = useRCPremium();
-
-  const paddlePremium = paddle.data?.isPremium ?? false;
-  const rcPremium = isNativePlatform() ? !!rc.data?.isPremium : false;
-  const isPremium = paddlePremium || rcPremium;
-  // RevenueCat supplies initial Free-shaped data while its authoritative native
-  // request is still running. Callers that gate Premium-only persistence must
-  // distinguish that unresolved state from a resolved Free entitlement.
-  const isEntitlementResolved =
-    isPremium || (!paddle.isPending && (!isNativePlatform() || !rc.isFetching));
+  const isPremium = serverAuthoritativePremium(paddle.data);
+  const isEntitlementResolved = !paddle.isPending;
 
   return {
     ...paddle,
-    data: paddle.data
-      ? { ...paddle.data, isPremium }
-      : rcPremium
-        ? { subscription: null, isPremium: true }
-        : paddle.data,
-    rc: rc.data,
+    data: paddle.data ? { ...paddle.data, isPremium } : paddle.data,
     isNative: isNativePlatform(),
     isEntitlementResolved,
   };
