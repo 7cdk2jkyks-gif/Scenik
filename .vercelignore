@@ -1,0 +1,18 @@
+# Local credentials/configuration must never enter a deployment upload.
+.env
+.env.*
+!.env.example
+.git
+.vercel
+node_modules
+# Native builds are installed separately; Vercel serves the web application.
+/ios
+/dist
+/.output
+/.nitro
+/.tanstack
+/supabase/.temp
+*.p8
+*.p12
+*.mobileprovision
+*.log

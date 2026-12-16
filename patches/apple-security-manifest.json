@@ -1,0 +1,6 @@
+{
+  "version": "8.3.38",
+  "file": "ios/Sources/SocialLoginPlugin/AppleProvider.swift",
+  "before": "1f15a25d5bfa8133f96b0a08d03fb49e995fa811359503c7cf02c7645eac3991",
+  "after": "133897047e888c248618b7704c4b16ec029873d06995ea349a4ffe9b7874026d"
+}

@@ -1,0 +1,18 @@
+# Local development configuration only; this file does not update hosted Auth.
+project_id = "rnbqmdwwnslwwbrkogqd"
+
+[auth]
+site_url = "http://localhost:8080"
+additional_redirect_urls = ["http://localhost:8080/auth", "https://www.goscenik.com/auth", "goscenik://auth"]
+
+[auth.email]
+enable_confirmations = true
+otp_length = 8
+
+[auth.email.template.confirmation]
+subject = "Your Scenik sign-in code"
+content_path = "./supabase/templates/email-otp.html"
+
+[auth.email.template.magic_link]
+subject = "Your Scenik sign-in code"
+content_path = "./supabase/templates/email-otp.html"

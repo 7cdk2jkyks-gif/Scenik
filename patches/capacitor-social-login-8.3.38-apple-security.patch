@@ -1,0 +1,267 @@
+--- a/ios/Sources/SocialLoginPlugin/AppleProvider.swift
++++ b/ios/Sources/SocialLoginPlugin/AppleProvider.swift
+@@ -68,8 +68,8 @@
+         switch self {
+         case .userDataSerializationError:
+             return NSLocalizedString("Error converting user data to JSON string.", comment: "")
+-        case .responseError(let error):
+-            return NSLocalizedString("Response error: \(error.localizedDescription)", comment: "")
++        case .responseError:
++            return NSLocalizedString("Apple sign-in request failed.", comment: "")
+         case .invalidResponseCode(let statusCode):
+             return NSLocalizedString("Invalid response code: \(statusCode).", comment: "")
+         case .noLocationHeader:
+@@ -78,12 +78,12 @@
+             return NSLocalizedString("Path components not found.", comment: "")
+         case .successPathComponentNotProvided:
+             return NSLocalizedString("Success path component not provided.", comment: "")
+-        case .backendDidNotReturnSuccess(let successValue):
+-            return NSLocalizedString("Backend did not return success=true, it returned success=\(successValue).", comment: "")
++        case .backendDidNotReturnSuccess:
++            return NSLocalizedString("Apple sign-in was not completed.", comment: "")
+         case .jsonParsingError:
+             return NSLocalizedString("Error parsing JSON response.", comment: "")
+-        case .specificJsonWritingError(let error):
+-            return NSLocalizedString("Error writing JSON. Error: \(error)", comment: "")
++        case .specificJsonWritingError:
++            return NSLocalizedString("Apple sign-in response could not be processed.", comment: "")
+         case .unknownError:
+             return NSLocalizedString("An unknown error occurred.", comment: "")
+         case .missingAccessToken:
+@@ -117,6 +117,12 @@
+     private let USER_INFO_KEY = "AppleUserInfo"
+     private var useProperTokenExchange = false
+ 
++    override init() {
++        super.init()
++        // Remove credentials left by older installations before any login is attempted.
++        try? retrieveState()
++    }
++
+     func initialize(redirectUrl: String? = nil, useProperTokenExchange: Bool = false) {
+         if let redirectUrl = redirectUrl {
+             self.redirectUrl = redirectUrl
+@@ -126,75 +132,31 @@
+         do {
+             try retrieveState()
+         } catch {
+-            print("retrieveState error: \(error)")
+-        }
+-    }
+-
++        }
++    }
++
++    // Scenik exchanges the one-shot result with Supabase; this provider is not a session store.
+     func persistState(idToken: String, refreshToken: String, accessToken: String) throws {
+-        // Create a dictionary to represent the JSON object
+-        let object: [String: String] = [
+-            "idToken": idToken,
+-            "refreshToken": refreshToken,
+-            "accessToken": accessToken
+-        ]
+-
+-        // Assign to instance variables
+-        self.idToken = idToken
+-        self.refreshToken = refreshToken
+-        self.accessToken = accessToken
+-
+-        // Convert the object to JSON data
+-        let jsonData = try JSONSerialization.data(withJSONObject: object, options: [])
+-
+-        // Convert JSON data to a string for logging
+-        if let jsonString = String(data: jsonData, encoding: .utf8) {
+-            // Log the object
+-            print("Apple persistState: \(jsonString)")
+-
+-            // Save the JSON string to UserDefaults or use your helper method
+-            UserDefaults.standard.set(jsonString, forKey: SHARED_PREFERENCE_NAME)
+-        } else {
+-            print("Error converting JSON data to String")
+-        }
++        try retrieveState()
+     }
+ 
+     func retrieveState() throws {
+-        // Retrieve the JSON string from persistent storage
+-        guard let jsonString = UserDefaults.standard.string(forKey: SHARED_PREFERENCE_NAME) else {
+-            print("No saved state found")
+-            return
+-        }
+-
+-        // Convert JSON string to Data
+-        guard let jsonData = jsonString.data(using: .utf8) else {
+-            print("Error converting JSON string to Data")
+-            return
+-        }
+-
+-        // Parse the JSON data
+-        guard let object = try JSONSerialization.jsonObject(with: jsonData, options: []) as? [String: String] else {
+-            print("Error parsing JSON data")
+-            return
+-        }
+-
+-        // Extract tokens
+-        guard let idToken = object["idToken"],
+-              let refreshToken = object["refreshToken"],
+-              let accessToken = object["accessToken"] else {
+-            print("Error: Missing tokens in retrieved data")
+-            return
+-        }
+-
+-        // Assign to instance variables
+-        self.idToken = idToken
+-        self.refreshToken = refreshToken
+-        self.accessToken = accessToken
+-
+-        // Log the retrieved object
+-        print("Apple retrieveState: \(object)")
++        // Purge legacy plaintext credentials without reading or migrating them.
++        UserDefaults.standard.removeObject(forKey: SHARED_PREFERENCE_NAME)
++        self.idToken = nil
++        self.refreshToken = nil
++        self.accessToken = nil
++    }
++
++    private func finish(_ result: Result<AppleProviderResponse, Error>) {
++        let callback = completion
++        completion = nil
++        try? retrieveState()
++        callback?(result)
+     }
+ 
+     func login(payload: [String: Any], completion: @escaping (Result<AppleProviderResponse, Error>) -> Void) {
++        try? retrieveState()
+         self.completion = completion
+ 
+         let appleIDProvider = ASAuthorizationAppleIDProvider()
+@@ -217,13 +179,6 @@
+     }
+ 
+     func logout(completion: @escaping (Result<Void, Error>) -> Void) {
+-        // we check only idtoken, because with apple, refresh token MIGHT not be set
+-        if self.idToken == nil || ((self.idToken?.isEmpty) == true) {
+-
+-            completion(.failure(NSError(domain: "AppleProvider", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not logged in; Cannot logout"])))
+-            return
+-        }
+-
+         self.idToken = nil
+         self.refreshToken = nil
+         self.accessToken = nil
+@@ -286,7 +241,6 @@
+ 
+                 if let decodedData = Data(base64Encoded: base64String, options: []),
+                    let payload = try? JSONSerialization.jsonObject(with: decodedData, options: []) as? [String: Any] {
+-                    print("payload", payload)
+                     decodedEmail = payload["email"] as? String ?? email
+                 }
+             }
+@@ -310,17 +264,17 @@
+                 self.sendRequest(code: response.accessToken?.token ?? "", identityToken: response.idToken ?? "", email: decodedEmail ?? "", firstName: firstName, lastName: lastName, completion: { result in
+                     switch result {
+                     case .success(let appleResponse):
+-                        self.completion?(.success(appleResponse))
++                        self.finish(.success(appleResponse))
+                     case .failure(let error):
+-                        self.completion?(.failure(error))
++                        self.finish(.failure(error))
+                     }
+                 }, skipUser: fullName?.givenName == nil)
+             } else {
+                 do {
+                     try self.persistState(idToken: response.idToken ?? "", refreshToken: "", accessToken: "")
+-                    self.completion?(.success(response))
++                    self.finish(.success(response))
+                 } catch {
+-                    self.completion?(.failure(AppleProviderError.specificJsonWritingError(error)))
++                    self.finish(.failure(AppleProviderError.specificJsonWritingError(error)))
+                 }
+             }
+         }
+@@ -353,7 +307,6 @@
+             // Convert the user dictionary to a JSON string
+             guard let userData = try? JSONSerialization.data(withJSONObject: user, options: []),
+                   let userJSONString = String(data: userData, encoding: .utf8) else {
+-                print("Error converting user data to JSON string")
+                 return
+             }
+ 
+@@ -372,19 +325,16 @@
+         .response { response in
+             // Access the HTTPURLResponse
+             if let httpResponse = response.response {
+-                print("Status Code: \(httpResponse.statusCode)")
+ 
+                 // Check if the response is a redirect
+                 if (300...399).contains(httpResponse.statusCode) {
+                     if let location = httpResponse.headers.value(for: "Location") {
+-                        print("Redirect Location: \(location)")
+ 
+                         // Parse the redirect URL
+                         if let redirectURL = URL(string: location),
+                            let urlComponents = URLComponents(url: redirectURL, resolvingAgainstBaseURL: false),
+                            let pathComponents = urlComponents.queryItems {
+ 
+-                            print("Query items: \(String(describing: urlComponents.queryItems))")
+ 
+                             // there are 4 main ways this can go:
+                             // 1. it provides the "code" and we fetch apple servers in order to get the JWT (yuck)
+@@ -467,28 +417,17 @@
+ 
+                         } else {
+                             completion(.failure(.pathComponentsNotFound))
+-                            print("Path components not found")
+                             return
+                         }
+                     } else {
+                         completion(.failure(.noLocationHeader))
+-                        print("No Location header found in the redirect response")
+                         return
+                     }
+                 } else {
+-                    // Handle non-redirect responses
+-                    if let data = response.data,
+-                       let responseString = String(data: data, encoding: .utf8) {
+-                        print("Response: \(responseString)")
+-                    } else {
+-                        print("No response data received")
+-                    }
+-
+                     completion(.failure(.invalidResponseCode(statusCode: httpResponse.statusCode)))
+                 }
+             } else if let error = response.error {
+                 completion(.failure(.responseError(error)))
+-                print("Error: \(error)")
+             }
+         }
+     }
+@@ -560,11 +499,6 @@
+                         )
+ 
+                         // Log the tokens (replace with your logging mechanism)
+-                        print("Apple Access Token is: \(accessToken)")
+-                        print("Expires in: \(expiresIn)")
+-                        print("Refresh token: \(refreshToken)")
+-                        print("ID Token: \(idToken)")
+-                        print("Apple User ID: \(userId)")
+ 
+                         do {
+                             try self.persistState(idToken: idToken, refreshToken: refreshToken, accessToken: accessToken)
+@@ -582,7 +516,6 @@
+                 }
+             case .failure(let error):
+                 if let statusCode = response.response?.statusCode {
+-                    print("error", response.debugDescription)
+                     completion(.failure(.invalidResponseCode(statusCode: statusCode)))
+                 } else {
+                     completion(.failure(.responseError(error)))
+@@ -592,7 +525,7 @@
+     }
+ 
+     func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
+-        completion?(.failure(error))
++        finish(.failure(NSError(domain: "AppleProvider", code: (error as NSError).code)))
+     }
+ 
+     // MARK: - ASAuthorizationControllerPresentationContextProviding
