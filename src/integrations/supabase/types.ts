@@ -8,6 +8,13 @@ export type Database = {
   };
   public: {
     Tables: {
+      revenuecat_reconciliation_clock: {
+        Row: { singleton: boolean; revision: number };
+        Insert: { singleton?: boolean; revision?: number };
+        Update: { singleton?: boolean; revision?: number };
+        Relationships: [];
+      };
+
       introductory_journeys: {
         Row: {
           user_id: string;
@@ -620,6 +627,19 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      receive_revenuecat_transfer: {
+        Args: { p_id: string; p_at: string; p_from: string[]; p_to: string[] };
+        Returns: boolean;
+      };
+      apply_revenuecat_transfer: {
+        Args: { p_id: string; p_revision: number; p_evidence: Json };
+        Returns: boolean;
+      };
+      apply_revenuecat_verified_event: {
+        Args: { p_revision: number; p_event: Json };
+        Returns: boolean;
+      };
+
       owner_testing_authorized: { Args: { p_user_id: string }; Returns: boolean };
       apply_owner_testing_event: {
         Args: {

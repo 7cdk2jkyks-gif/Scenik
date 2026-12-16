@@ -122,6 +122,7 @@ export type RevenueCatOrderingState = {
   eventId: string;
   eventAtMs: number;
   status: string;
+  userId?: string;
 };
 
 /** Equal-time events converge on the most restrictive state; equal states use
@@ -153,6 +154,25 @@ export async function processTrustedRevenueCatEvent(
 ): Promise<boolean> {
   if (!(await dependencies.userExists(event.userId))) return false;
   const current = await dependencies.readCurrent(event.transactionId);
+  if (current && current.userId !== event.userId) {
+    throw new Error("RevenueCat ownership reconciliation required");
+  }
   if (!shouldApplyRevenueCatEvent(current, event)) return false;
   return dependencies.apply(event);
+}
+
+/** TRANSFER has no transaction-level authority. Reconcile both customers before
+ * applying it; never acknowledge a transfer as an unsupported successful event. */
+export function revenueCatTransferNeedsReconciliation(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const event = (payload as { event?: Record<string, unknown> }).event;
+  return !!event && event.type === "TRANSFER" && event.environment !== "SANDBOX";
+}
+
+export function revenueCatPermanentUserExists(
+  user: { is_anonymous?: boolean } | null,
+  error: { status?: number } | null,
+): boolean {
+  if (error && error.status !== 404) throw error;
+  return !error && !!user && !user.is_anonymous;
 }

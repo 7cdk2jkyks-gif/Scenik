@@ -1,8 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import {
-  processTrustedRevenueCatEvent,
+  revenueCatPermanentUserExists,
   trustedRevenueCatEvent,
 } from "@/lib/revenuecat-webhook.server";
+
+import { parseTransfer, localOwners, readOwnership } from "@/lib/revenuecat-transfer.server";
 
 export const Route = createFileRoute("/api/public/payments/revenuecat")({
   server: {
@@ -53,55 +55,93 @@ export const Route = createFileRoute("/api/public/payments/revenuecat")({
           }
         }
 
-        const event = trustedRevenueCatEvent(payload);
-        // RevenueCat retries non-2xx responses. Acknowledging an untrusted or
-        // unsupported event without persisting it is the fail-closed contract.
-        if (!event) return Response.json({ received: true, applied: false });
-
-        const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
         try {
-          const applied = await processTrustedRevenueCatEvent(event, {
-            userExists: async (userId) => {
-              const { data, error } = await supabaseAdmin.auth.admin.getUserById(userId);
-              return !error && !!data.user;
-            },
-            readCurrent: async (transactionId) => {
-              const { data, error } = await supabaseAdmin
-                .from("subscriptions")
-                .select("status,revenuecat_event_id,revenuecat_event_at")
-                .eq("provider", "apple")
-                .eq("store_transaction_id", transactionId)
-                .maybeSingle();
-              if (error) throw error;
-              if (!data?.revenuecat_event_id || !data.revenuecat_event_at) return null;
-              return {
-                eventId: data.revenuecat_event_id,
-                eventAtMs: new Date(data.revenuecat_event_at).getTime(),
-                status: data.status,
-              };
-            },
-            apply: async (trusted) => {
-              const { data, error } = await supabaseAdmin.rpc(
-                "apply_revenuecat_subscription_event",
-                {
-                  p_event_id: trusted.eventId,
-                  p_event_at: trusted.eventAt,
-                  p_user_id: trusted.userId,
-                  p_product_id: trusted.productId,
-                  p_entitlement_id: trusted.entitlementId,
-                  p_store_transaction_id: trusted.transactionId,
-                  p_status: trusted.status,
-                  p_current_period_start: trusted.periodStart,
-                  p_current_period_end: trusted.periodEnd,
-                  p_cancel_at_period_end: trusted.cancelAtPeriodEnd,
-                  p_period_type: trusted.periodType,
-                },
+          const transfer = parseTransfer(payload);
+          const event = trustedRevenueCatEvent(payload);
+          if (!transfer && !event) return Response.json({ received: true, applied: false });
+          const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+          const permanentUser = async (id: string) => {
+            const { data, error } = await supabaseAdmin.auth.admin.getUserById(id);
+            return revenueCatPermanentUserExists(data.user, error);
+          };
+          if (transfer) {
+            const { data: complete, error } = await supabaseAdmin.rpc(
+              "receive_revenuecat_transfer",
+              { p_id: transfer.id, p_at: transfer.at, p_from: transfer.from, p_to: transfer.to },
+            );
+            if (error) throw error;
+            if (complete) return Response.json({ received: true, applied: false });
+          }
+          const { data: clock, error: clockError } = await supabaseAdmin
+            .from("revenuecat_reconciliation_clock")
+            .select("revision")
+            .eq("singleton", true)
+            .single();
+          if (clockError || !clock) throw Error("Reconciliation unavailable");
+          if (transfer) {
+            const owners = localOwners(transfer);
+            const { data: rows, error } = owners.length
+              ? await supabaseAdmin
+                  .from("subscriptions")
+                  .select("store_transaction_id,user_id,product_id")
+                  .eq("provider", "apple")
+                  .eq("environment", "live")
+                  .in("user_id", owners)
+                  .limit(21)
+              : { data: [], error: null };
+            if (error || !rows || rows.length > 20) throw Error("Reconciliation unavailable");
+            const started = Date.now();
+            const evidence = [];
+            for (const row of rows) {
+              if (Date.now() - started > 20000) throw Error("Reconciliation deadline");
+              if (!row.store_transaction_id) throw Error("Missing transaction identity");
+              evidence.push(
+                await readOwnership(
+                  { ...row, store_transaction_id: row.store_transaction_id },
+                  permanentUser,
+                ),
               );
-              if (error) throw error;
-              return data === true;
+            }
+            const result = await supabaseAdmin.rpc("apply_revenuecat_transfer", {
+              p_id: transfer.id,
+              p_revision: clock.revision,
+              p_evidence: evidence,
+            });
+            if (result.error) throw result.error;
+            return Response.json({ received: true, applied: result.data === true });
+          }
+          if (!event) throw Error("Invalid event");
+          const evidence = await readOwnership(
+            {
+              store_transaction_id: event.transactionId,
+              user_id: event.userId,
+              product_id: event.productId,
+            },
+            permanentUser,
+          );
+          // Current provider ownership wins over historical event identity; never use aliases.
+          // An unbound destination revokes an existing row but cannot create a new entitlement.
+          const { data: current, error: readError } = await supabaseAdmin
+            .from("subscriptions")
+            .select("user_id")
+            .eq("provider", "apple")
+            .eq("store_transaction_id", event.transactionId)
+            .maybeSingle();
+          if (readError) throw readError;
+          const owner = evidence.owner ?? current?.user_id;
+          if (!owner) return Response.json({ received: true, applied: false });
+          const result = await supabaseAdmin.rpc("apply_revenuecat_verified_event", {
+            p_revision: clock.revision,
+            p_event: {
+              ...event,
+              userId: owner,
+              status: evidence.status,
+              periodEnd: evidence.end,
+              observedAt: evidence.observed_at,
             },
           });
-          return Response.json({ received: true, applied });
+          if (result.error) throw result.error;
+          return Response.json({ received: true, applied: result.data === true });
         } catch {
           return new Response("Webhook unavailable", { status: 503 });
         }
