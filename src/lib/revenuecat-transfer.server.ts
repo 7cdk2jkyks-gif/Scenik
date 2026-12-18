@@ -80,19 +80,55 @@ export async function readOwnership(
     s.ownership !== "purchased"
   )
     throw Error("TRANSFER_EVIDENCE_DENIED");
+  const end = s.current_period_ends_at;
+  if (end !== null && (!Number.isSafeInteger(end) || end <= 0))
+    throw Error("TRANSFER_EXPIRY_INVALID");
+  // Independently verified dashboard catalog, 17 December 2026.
+  // An omitted expansion is not a grant: the current subscription must still
+  // return the exact project-bound Premium entitlement and pass every access gate.
+  const verifiedProducts: Record<string, string> = {
+    prodcfb7043cf8: "com.GoScenik.premium.monthly",
+    prod3ab9ea3224: "com.GoScenik.premium.annual",
+  };
   // v2 product_id is an RC ID, not the App Store product string.
   const ent = s.entitlements;
   if (ent?.next_page || !Array.isArray(ent?.items)) throw Error("TRANSFER_ENTITLEMENT_AMBIGUOUS");
-  const premium = ent.items.find((x: { lookup_key?: string }) => x.lookup_key === "premium");
+  const premiums = ent.items.filter(
+    (x: { lookup_key?: string } | null) => x?.lookup_key === "premium",
+  );
+  if (premiums.length > 1) throw Error("TRANSFER_ENTITLEMENT_AMBIGUOUS");
+  const premium = premiums[0];
   const products = premium?.products;
+  const verifiedExpiredWithoutEntitlements =
+    project === "proj305cd464" &&
+    s.store === "app_store" &&
+    s.status === "expired" &&
+    s.gives_access === false &&
+    end !== null &&
+    end <= Date.now() &&
+    ent.items.length === 0 &&
+    Object.hasOwn(verifiedProducts, s.product_id) &&
+    verifiedProducts[s.product_id] === row.product_id;
+  // RevenueCat entitlements/products are expandable. Do not require an
+  // expansion that subscriptions:read does not return; never ignore a supplied
+  // conflicting, empty, paginated or malformed expansion.
+  const catalogPairMatches =
+    project === "proj305cd464" &&
+    s.store === "app_store" &&
+    Object.hasOwn(verifiedProducts, s.product_id) &&
+    verifiedProducts[s.product_id] === row.product_id;
+  const productMatches =
+    premium && !Object.hasOwn(premium, "products")
+      ? catalogPairMatches && premium.id === "entl8b84344261"
+      : !products?.next_page &&
+        Array.isArray(products?.items) &&
+        products.items.some(
+          (p: { id?: string; store_identifier?: string } | null) =>
+            p?.id === s.product_id && p?.store_identifier === row.product_id,
+        );
   if (
-    !premium ||
-    products?.next_page ||
-    !Array.isArray(products?.items) ||
-    !products.items.some(
-      (p: { id?: string; store_identifier?: string }) =>
-        p.id === s.product_id && p.store_identifier === row.product_id,
-    )
+    !verifiedExpiredWithoutEntitlements &&
+    (!premium || premium.project_id !== project || !productMatches)
   )
     throw Error("TRANSFER_PRODUCT_DENIED");
   const approved = (
@@ -103,9 +139,7 @@ export async function readOwnership(
     .map((x) => x.trim());
   if (!approved.includes(row.product_id) || typeof s.gives_access !== "boolean")
     throw Error("TRANSFER_PRODUCT_DENIED");
-  const end = s.current_period_ends_at;
-  if (end !== null && (!Number.isSafeInteger(end) || end <= 0))
-    throw Error("TRANSFER_EXPIRY_INVALID");
+
   const owner =
     uuid.test(s.customer_id) && (await permanentUser(s.customer_id)) ? s.customer_id : null;
   const active = owner !== null && s.gives_access && end !== null && end > Date.now();

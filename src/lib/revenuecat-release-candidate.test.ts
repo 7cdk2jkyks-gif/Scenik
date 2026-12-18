@@ -100,6 +100,7 @@ test("actual handler wires current ownership, retries, transfer persistence and 
             items: [
               {
                 lookup_key: "premium",
+                project_id: "projfixture",
                 products: { items: [{ id: "prod", store_identifier: payload.event.product_id }] },
               },
             ],
